@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -40,7 +41,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,7 +62,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -130,6 +131,14 @@ STATS_FILE = os.environ.get("STATS_FILE", "data/stats.json").strip() or "data/st
 STATS_SYNC_INTERVAL = max(0.0, float(os.environ.get("STATS_SYNC_INTERVAL", "30") or "30"))
 STATS_BRANCH = "stats"
 
+# ---------------- 相同题目答案缓存 ----------------
+# 仅缓存「首轮、无追问」的完整回答：同题同档位再次提问直接命中，不消耗上游额度、秒回。
+#   SITE_CACHE_SIZE 缓存条数上限（LRU），0 关闭，默认 256
+#   SITE_CACHE_TTL  缓存有效期（秒），默认 86400（24 小时）
+# 降级（后备模型给出）的回答不写入缓存，避免较弱模型的答案长期停留。
+SITE_CACHE_SIZE = max(0, int(os.environ.get("SITE_CACHE_SIZE", "256") or "256"))
+SITE_CACHE_TTL = max(0.0, float(os.environ.get("SITE_CACHE_TTL", "86400") or "86400"))
+
 # ---------------- 运行状态 ----------------
 _state: dict = {
     "ready": False,
@@ -140,6 +149,7 @@ _state: dict = {
     "model": None,
     "solver": None,
     "upstream_error": None,
+    "cache_hits": 0,
 }
 _load_lock = threading.Lock()
 _loader_lock = threading.Lock()
@@ -678,10 +688,11 @@ def _api_stream_once(model: str, messages: list[dict], level: int, fallback: boo
     _state["upstream_error"] = None
 
 
-def _api_deltas(question: str, level: int, history: list[dict]):
+def _api_deltas(question: str, level: int, history: list[dict], meta: dict | None = None):
     """云端生成：主模型限流/过载时按退避重试，仍失败则降级到后备模型。
 
     只在「尚未向用户输出任何正文」时重试/降级，避免内容重复。
+    meta 记录本次实际产出答案的模型（model）与是否走了降级（fallback）。
     """
     messages = build_messages(question, level, history)
     models = _api_models()
@@ -699,6 +710,9 @@ def _api_deltas(question: str, level: int, history: list[dict]):
                 for piece in _api_stream_once(model, messages, level, fallback=mi > 0):
                     produced = True
                     yield piece
+                if meta is not None:
+                    meta["model"] = model
+                    meta["fallback"] = mi > 0
                 return
             except UpstreamError as exc:
                 last_err = exc
@@ -731,15 +745,15 @@ def _api_deltas(question: str, level: int, history: list[dict]):
     raise last_err
 
 
-def _deltas(question: str, level: int, history: list[dict]):
+def _deltas(question: str, level: int, history: list[dict], meta: dict | None = None):
     if MODE == "api":
-        yield from _api_deltas(question, level, history)
+        yield from _api_deltas(question, level, history, meta)
     else:
         yield from _local_deltas(question, level, history)
 
 
-def _collect(question: str, level: int, history: list[dict]) -> str:
-    gen = _deltas(question, level, history)
+def _collect(question: str, level: int, history: list[dict], meta: dict | None = None) -> str:
+    gen = _deltas(question, level, history, meta)
     try:
         return "".join(piece for piece in gen if piece).strip()
     finally:
@@ -932,11 +946,65 @@ def _stats_snapshot() -> dict:
         }
 
 
+# ---------------- 相同题目答案缓存（LRU + TTL） ----------------
+_cache_lock = threading.Lock()
+_cache: "OrderedDict[str, tuple[float, str, str | None]]" = OrderedDict()
+
+
+def _cache_key(question: str, level: int) -> str:
+    norm = " ".join(question.split())
+    return hashlib.sha256(f"{level}|{norm}".encode("utf-8")).hexdigest()
+
+
+def _cache_get(question: str, level: int, history: list[dict]) -> dict | None:
+    """仅首轮（无追问）可命中；返回 {"answer", "model"} 或 None。"""
+    if SITE_CACHE_SIZE <= 0 or SITE_CACHE_TTL <= 0 or history:
+        return None
+    key = _cache_key(question, level)
+    now = time.time()
+    with _cache_lock:
+        item = _cache.get(key)
+        if item is None:
+            return None
+        ts, answer, model = item
+        if now - ts > SITE_CACHE_TTL:
+            _cache.pop(key, None)
+            return None
+        _cache.move_to_end(key)
+        return {"answer": answer, "model": model}
+
+
+def _cache_put(
+    question: str, level: int, history: list[dict], answer: str, model: str | None
+) -> None:
+    if SITE_CACHE_SIZE <= 0 or SITE_CACHE_TTL <= 0 or history or not answer:
+        return
+    key = _cache_key(question, level)
+    with _cache_lock:
+        _cache[key] = (time.time(), answer, model)
+        _cache.move_to_end(key)
+        while len(_cache) > SITE_CACHE_SIZE:
+            _cache.popitem(last=False)
+
+
+def _cache_info() -> dict:
+    with _cache_lock:
+        size = len(_cache)
+    return {
+        "size": size,
+        "max": SITE_CACHE_SIZE,
+        "ttl": int(SITE_CACHE_TTL),
+        "hits": int(_state.get("cache_hits") or 0),
+    }
+
+
 def _sse(obj: dict) -> bytes:
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
 def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot: _Slot):
+    meta: dict = {}
+    parts: list[str] = []
     try:
         yield _sse({"type": "meta", "backend": _state.get("backend") or "local"})
         if MODE == "api":
@@ -945,7 +1013,7 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
 
             def _worker() -> None:
                 try:
-                    for delta in _deltas(question, level, history):
+                    for delta in _deltas(question, level, history, meta):
                         q.put(("delta", delta))
                     q.put(("done", None))
                 except UpstreamError as exc:  # 交给主线程按 SSE error 事件转发
@@ -961,6 +1029,7 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
                     yield b": ping\n\n"  # SSE 注释行：前端解析器会忽略，仅用于保活
                     continue
                 if kind == "delta":
+                    parts.append(str(value))
                     yield _sse({"type": "delta", "text": value})
                 elif kind == "done":
                     break
@@ -969,13 +1038,26 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
                 else:
                     raise RuntimeError("upstream worker failed")
         else:
-            for delta in _deltas(question, level, history):
+            for delta in _deltas(question, level, history, meta):
+                parts.append(delta)
                 yield _sse({"type": "delta", "text": delta})
+        answer = "".join(parts).strip()
+        degraded = bool(meta.get("fallback"))
+        if answer and not degraded:
+            _cache_put(question, level, history, answer, meta.get("model") or _state.get("model"))
         try:
             _record_solve()
         except Exception:  # noqa: BLE001
             logger.exception("[stats] 记录解题次数失败")
-        yield _sse({"type": "done", "elapsed_ms": int((time.time() - t0) * 1000)})
+        yield _sse(
+            {
+                "type": "done",
+                "elapsed_ms": int((time.time() - t0) * 1000),
+                "cached": False,
+                "model_used": meta.get("model") or _state.get("model"),
+                "degraded": degraded,
+            }
+        )
     except UpstreamError as exc:
         logger.error("[site] 生成失败（上游）code=%s", exc.code)
         yield _sse({"type": "error", "code": exc.code, "message": exc.message})
@@ -990,6 +1072,30 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
         )
     finally:
         slot.release()
+
+
+def _cached_sse_stream(cached: dict, t0: float):
+    """缓存命中的流式回复：直接回放缓存答案（不占并发槽、不调上游）。"""
+    try:
+        yield _sse({"type": "meta", "backend": _state.get("backend") or "local", "cached": True})
+        text = cached.get("answer") or ""
+        for i in range(0, len(text), 160):
+            yield _sse({"type": "delta", "text": text[i : i + 160]})
+        try:
+            _record_solve()
+        except Exception:  # noqa: BLE001
+            logger.exception("[stats] 记录解题次数失败")
+        yield _sse(
+            {
+                "type": "done",
+                "elapsed_ms": int((time.time() - t0) * 1000),
+                "cached": True,
+                "model_used": cached.get("model"),
+                "degraded": False,
+            }
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("[site] 缓存回放失败")
 
 
 # ---------------- FastAPI 应用 ----------------
@@ -1066,6 +1172,7 @@ async def api_status() -> dict:
         if MODE == "api"
         else None,
         "solve_total": _stats["solve_total"],
+        "cache": _cache_info(),
         "version": APP_VERSION,
     }
     if DEBUG and _state.get("error_detail"):
@@ -1084,6 +1191,20 @@ async def api_ask(request: Request) -> dict:
     _check_rate(request)
     data = await _read_json(request)
     question, level, history = _parse_ask(data)
+    cached = _cache_get(question, level, history)
+    if cached is not None:
+        _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
+        try:
+            await run_in_threadpool(_record_solve)
+        except Exception:  # noqa: BLE001
+            logger.exception("[stats] 记录解题次数失败")
+        return {
+            "answer": cached["answer"],
+            "elapsed_ms": 0,
+            "backend": _state.get("backend"),
+            "model_used": cached.get("model"),
+            "cached": True,
+        }
     await run_in_threadpool(_require_ready)
 
     acquired = await run_in_threadpool(_acquire_slot, QUEUE_WAIT)
@@ -1096,13 +1217,17 @@ async def api_ask(request: Request) -> dict:
         )
     slot = _Slot()
     t0 = time.time()
+    meta: dict = {}
     try:
-        answer = await run_in_threadpool(_collect, question, level, history)
+        answer = await run_in_threadpool(_collect, question, level, history, meta)
     except UpstreamError as exc:
         raise ApiError(exc.status_code, exc.code, exc.message, headers=exc.headers) from exc
     finally:
         slot.release()
+    model_used = meta.get("model") or _state.get("model")
     if answer:
+        if not meta.get("fallback"):
+            _cache_put(question, level, history, answer, model_used)
         try:
             await run_in_threadpool(_record_solve)
         except Exception:  # noqa: BLE001
@@ -1111,6 +1236,8 @@ async def api_ask(request: Request) -> dict:
         "answer": answer or "（模型没有给出回答，请换个问法试试）",
         "elapsed_ms": int((time.time() - t0) * 1000),
         "backend": _state.get("backend"),
+        "model_used": model_used,
+        "cached": False,
     }
 
 
@@ -1119,6 +1246,18 @@ async def api_ask_stream(request: Request):
     _check_rate(request)
     data = await _read_json(request)
     question, level, history = _parse_ask(data)
+    cached = _cache_get(question, level, history)
+    if cached is not None:
+        _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
+        t0 = time.time()
+        return StreamingResponse(
+            _cached_sse_stream(cached, t0),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
     await run_in_threadpool(_require_ready)
 
     acquired = await run_in_threadpool(_acquire_slot, QUEUE_WAIT)

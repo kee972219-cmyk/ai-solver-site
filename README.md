@@ -21,6 +21,9 @@ export UPSTREAM_FALLBACK_MODELS=glm-4.5-flash,glm-4-flash-250414
 # 可选：全网累计解题次数持久化到仓库 stats 分支（不设则仅内存计数，重启归零）
 # export STATS_GITHUB_REPO=kee972219-cmyk/ai-solver-site
 # export STATS_GITHUB_TOKEN=你的 GitHub 令牌（该仓库 Contents 读写）
+# 可选：相同题目答案缓存（默认开启 256 条 / 24 小时；命中不再调上游）
+# export SITE_CACHE_SIZE=256
+# export SITE_CACHE_TTL=86400
 python -m app.public_site     # 打开 http://127.0.0.1:8787
 ```
 
@@ -48,6 +51,8 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `UPSTREAM_FALLBACK_MODELS` | `glm-4.5-flash,glm-4-flash-250414`（主模型限流/额度用尽时按顺序降级：先同代免费模型 `glm-4.5-flash`（128K/96K），仍失败再老模型 `glm-4-flash-250414`；后备用老参数：提示词表 max_tokens、温度 0、不带思考开关） |
 | `STATS_GITHUB_REPO` | `kee972219-cmyk/ai-solver-site`（全网累计解题次数的持久化仓库；与 `STATS_GITHUB_TOKEN` 同时设置才生效，数据写在仓库 `stats` 分支 `data/stats.json`） |
 | `STATS_GITHUB_TOKEN` | 你的 GitHub 令牌（建议 fine-grained，只授权该仓库 Contents: Read and write；不填则计数只存内存、实例重启归零） |
+| `SITE_CACHE_SIZE` | `256`（可选：相同题目答案缓存条数上限，0 关闭；只缓存首轮、无追问、非降级的回答） |
+| `SITE_CACHE_TTL` | `86400`（可选：缓存有效期秒，默认 24 小时） |
 | `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
 
 4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。
@@ -57,6 +62,8 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 - 免费实例无访问约 15 分钟后休眠，首次访问需要等 30~60 秒冷启动；
 - 全网累计解题次数显示在页面底部（`GET /api/stats` 可查）：配置 `STATS_GITHUB_REPO` + `STATS_GITHUB_TOKEN` 后
   计数存到仓库 `stats` 分支，重启/重新部署自动恢复；未配置则只存内存（重启归零）；
+- 相同题目（同档位、无追问）重复提问会命中答案缓存（默认 256 条 / 24 小时），秒回且不消耗上游额度；
+  `/api/ask` 与 SSE `done` 事件会标注 `model_used` / `degraded`（是否降级）/ `cached`（是否缓存命中）；
 - 监听端口取平台注入的 `PORT`，未注入时默认 8787；
 - 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中；
 - 思考型模型会先推理再输出正文，页面会显示「思考中 · Xs」计时；服务端每 5 秒发 SSE 心跳保活；

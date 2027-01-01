@@ -27,5 +27,11 @@ services:
         value: "1.0"
       - key: UPSTREAM_EXTRA_BODY
         value: '{"thinking":{"type":"enabled"}}'
+      - key: UPSTREAM_RETRIES
+        value: "2"
+      - key: UPSTREAM_RETRY_BACKOFF
+        value: "1.5"
+      - key: UPSTREAM_FALLBACK_MODELS
+        value: glm-4-flash-250414
       - key: UPSTREAM_API_KEY
         sync: false

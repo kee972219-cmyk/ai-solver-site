@@ -58,7 +58,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -98,6 +98,18 @@ UPSTREAM_EXTRA_BODY = os.environ.get("UPSTREAM_EXTRA_BODY", "").strip()
 UPSTREAM_MAX_TOKENS = os.environ.get("UPSTREAM_MAX_TOKENS", "").strip()
 UPSTREAM_TEMPERATURE = os.environ.get("UPSTREAM_TEMPERATURE", "").strip()
 SSE_HEARTBEAT = float(os.environ.get("SITE_SSE_HEARTBEAT", "5") or "5")
+# 上游限流/过载时的韧性（免费模型高峰期经常 429/1302/1305）：
+#   UPSTREAM_RETRIES         同一模型在「尚未输出正文」时遇到可重试错误的重试次数，默认 2（即最多 3 次）
+#   UPSTREAM_RETRY_BACKOFF   第 n 次重试前等待 n * 该秒数（默认 1.5，上限 8 秒）
+#   UPSTREAM_FALLBACK_MODELS 逗号分隔的后备模型；主模型限流/额度用尽时按顺序降级（同一 Key 与 Base）
+UPSTREAM_RETRIES = max(0, int(os.environ.get("UPSTREAM_RETRIES", "2") or "0"))
+UPSTREAM_RETRY_BACKOFF = max(0.0, float(os.environ.get("UPSTREAM_RETRY_BACKOFF", "1.5") or "0"))
+UPSTREAM_FALLBACK_MODELS = os.environ.get("UPSTREAM_FALLBACK_MODELS", "").strip()
+# 后备模型通常更老、能力更弱，沿用「思考模型之前」的老参数（提示词表 max_tokens、温度 0、无思考开关）；
+# 需要时可用下面三项单独覆盖后备模型（都留空即用默认）
+UPSTREAM_FALLBACK_MAX_TOKENS = os.environ.get("UPSTREAM_FALLBACK_MAX_TOKENS", "").strip()
+UPSTREAM_FALLBACK_TEMPERATURE = os.environ.get("UPSTREAM_FALLBACK_TEMPERATURE", "").strip()
+UPSTREAM_FALLBACK_EXTRA_BODY = os.environ.get("UPSTREAM_FALLBACK_EXTRA_BODY", "").strip()
 
 # ---------------- 运行状态 ----------------
 _state: dict = {
@@ -108,6 +120,7 @@ _state: dict = {
     "backend": None,
     "model": None,
     "solver": None,
+    "upstream_error": None,
 }
 _load_lock = threading.Lock()
 _loader_lock = threading.Lock()
@@ -131,12 +144,20 @@ class ApiError(Exception):
 class UpstreamError(RuntimeError):
     """云端接口失败：带面向用户的中文提示与建议 HTTP 状态码（细节只进日志）。"""
 
-    def __init__(self, code: str, message: str, status_code: int = 502, headers: dict | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 502,
+        headers: dict | None = None,
+        retryable: bool = False,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.headers = headers or {}
+        self.retryable = retryable
 
 
 # ---------------- 限流 ----------------
@@ -394,21 +415,28 @@ def _local_deltas(question: str, level: int, history: list[dict]):
 
 
 # ---------------- 推理：云端 OpenAI 兼容接口 ----------------
-def _upstream_extra_body() -> dict:
-    """解析 UPSTREAM_EXTRA_BODY（JSON 对象）；非法或越权字段直接丢弃。"""
-    raw = UPSTREAM_EXTRA_BODY
+def _parse_extra_body(raw: str, label: str) -> dict:
+    """解析追加请求体（JSON 对象）；非法或受保护字段直接丢弃。"""
     if not raw:
         return {}
     try:
         extra = json.loads(raw)
     except json.JSONDecodeError:
-        logger.warning("[site] UPSTREAM_EXTRA_BODY 不是合法 JSON，已忽略")
+        logger.warning("[site] %s 不是合法 JSON，已忽略", label)
         return {}
     if not isinstance(extra, dict):
-        logger.warning("[site] UPSTREAM_EXTRA_BODY 必须是 JSON 对象，已忽略")
+        logger.warning("[site] %s 必须是 JSON 对象，已忽略", label)
         return {}
     locked = {"model", "messages", "stream", "temperature", "max_tokens"}
     return {k: v for k, v in extra.items() if k not in locked}
+
+
+def _upstream_extra_body() -> dict:
+    return _parse_extra_body(UPSTREAM_EXTRA_BODY, "UPSTREAM_EXTRA_BODY")
+
+
+def _fallback_extra_body() -> dict:
+    return _parse_extra_body(UPSTREAM_FALLBACK_EXTRA_BODY, "UPSTREAM_FALLBACK_EXTRA_BODY")
 
 
 def _scrub(text: str) -> str:
@@ -419,7 +447,24 @@ def _scrub(text: str) -> str:
     return text
 
 
-def _map_http_error(status: int) -> UpstreamError:
+# 智谱/OpenAI 兼容接口 body.error.code 里的「额度/权益」类错误：重试无意义，应换模型或等额度重置
+_QUOTA_CODES = {
+    "1113",  # 余额不足/无资源包
+    "1308", "1309", "1310", "1311", "1314", "1315",  # 用量/套餐上限、套餐不含该模型
+    "1316", "1317", "1318", "1319", "1320", "1321",  # 5 小时 / 7 天用量上限
+}
+
+
+def _map_http_error(status: int, upstream_code: str = "") -> UpstreamError:
+    code = (upstream_code or "").strip()
+    if code in _QUOTA_CODES:
+        return UpstreamError(
+            "upstream_quota",
+            "AI 服务额度已用尽（当前模型限流或免费额度用完），请稍后再试或联系站点管理员。",
+            429,
+            {"Retry-After": "30"},
+            retryable=False,
+        )
     if status in (401, 403):
         return UpstreamError(
             "upstream_auth", "AI 服务配置异常（密钥无效或无权限），请联系站点管理员。", 503
@@ -430,26 +475,30 @@ def _map_http_error(status: int) -> UpstreamError:
         )
     if status == 429:
         return UpstreamError(
-            "upstream_rate_limited", "AI 服务当前繁忙（上游限流），请稍后再试。", 429, {"Retry-After": "3"}
+            "upstream_rate_limited",
+            "AI 服务当前繁忙（上游限流），请稍后再试。",
+            429,
+            {"Retry-After": "3"},
+            retryable=True,
         )
     if status == 408:
         return UpstreamError(
-            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}, retryable=True
         )
     if 400 <= status < 500:
         return UpstreamError("upstream_rejected", "AI 服务没有接受这次请求，请换个问法或稍后重试。", 502)
     return UpstreamError(
-        "upstream_unavailable", "AI 服务暂时不可用，请稍后再试。", 503, {"Retry-After": "3"}
+        "upstream_unavailable",
+        "AI 服务暂时不可用，请稍后再试。",
+        503,
+        {"Retry-After": "3"},
+        retryable=True,
     )
 
 
-def _cloud_max_tokens(level: int) -> int:
-    """云端 max_tokens：未设 UPSTREAM_MAX_TOKENS 时沿用提示词表（本地/云端一致）。
-
-    UPSTREAM_MAX_TOKENS 支持单值（所有档位同值）或逗号分隔的三档（L1,L2,L3）。
-    """
+def _parse_max_tokens(raw: str, level: int, label: str) -> int:
+    """max_tokens 覆盖值：单值（所有档位同值）或逗号分隔三档（L1,L2,L3）；非法回退提示词表。"""
     default = LEVEL_MAX_TOKENS.get(level, LEVEL_MAX_TOKENS[3])
-    raw = UPSTREAM_MAX_TOKENS
     if not raw:
         return default
     parts = [x.strip() for x in raw.split(",") if x.strip()]
@@ -459,30 +508,81 @@ def _cloud_max_tokens(level: int) -> int:
         idx = min(max(level, 1), len(parts)) - 1
         return max(1, int(parts[idx]))
     except ValueError:
-        logger.warning("[site] UPSTREAM_MAX_TOKENS 格式非法，已回退提示词默认值")
+        logger.warning("[site] %s 格式非法，已回退提示词默认值", label)
         return default
 
 
-def _cloud_temperature() -> float:
-    if not UPSTREAM_TEMPERATURE:
+def _parse_temperature(raw: str, label: str) -> float:
+    if not raw:
         return 0
     try:
-        return float(UPSTREAM_TEMPERATURE)
+        return float(raw)
     except ValueError:
-        logger.warning("[site] UPSTREAM_TEMPERATURE 不是数字，已回退 0")
+        logger.warning("[site] %s 不是数字，已回退 0", label)
         return 0
 
 
-def _api_deltas(question: str, level: int, history: list[dict]):
-    messages = build_messages(question, level, history)
-    payload = {
-        "model": UPSTREAM_MODEL,
-        "messages": messages,
-        "temperature": _cloud_temperature(),
-        "max_tokens": _cloud_max_tokens(level),
-        "stream": True,
-    }
-    payload.update(_upstream_extra_body())
+def _cloud_max_tokens(level: int) -> int:
+    """主模型 max_tokens：未设 UPSTREAM_MAX_TOKENS 时沿用提示词表（本地/云端一致）。"""
+    return _parse_max_tokens(UPSTREAM_MAX_TOKENS, level, "UPSTREAM_MAX_TOKENS")
+
+
+def _cloud_temperature() -> float:
+    return _parse_temperature(UPSTREAM_TEMPERATURE, "UPSTREAM_TEMPERATURE")
+
+
+def _fallback_max_tokens(level: int) -> int:
+    return _parse_max_tokens(UPSTREAM_FALLBACK_MAX_TOKENS, level, "UPSTREAM_FALLBACK_MAX_TOKENS")
+
+
+def _fallback_temperature() -> float:
+    return _parse_temperature(UPSTREAM_FALLBACK_TEMPERATURE, "UPSTREAM_FALLBACK_TEMPERATURE")
+
+
+def _api_models() -> list[str]:
+    """主模型 + 后备模型（去重、保序）。"""
+    models: list[str] = [UPSTREAM_MODEL] if UPSTREAM_MODEL else []
+    for name in UPSTREAM_FALLBACK_MODELS.split(","):
+        name = name.strip()
+        if name and name not in models:
+            models.append(name)
+    return models
+
+
+def _upstream_error_code(detail: str) -> str:
+    """从上游错误响应里取 error.code（智谱为字符串数字，如 "1305"）。"""
+    try:
+        obj = json.loads(detail)
+    except (TypeError, ValueError):
+        return ""
+    err = obj.get("error") if isinstance(obj, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("code") or "")
+    if isinstance(err, str):
+        return err
+    return ""
+
+
+def _api_stream_once(model: str, messages: list[dict], level: int, fallback: bool = False):
+    """向云端发一次流式请求；失败抛 UpstreamError（retryable 表示是否值得重试/降级）。"""
+    if fallback:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": _fallback_temperature(),
+            "max_tokens": _fallback_max_tokens(level),
+            "stream": True,
+        }
+        payload.update(_fallback_extra_body())
+    else:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": _cloud_temperature(),
+            "max_tokens": _cloud_max_tokens(level),
+            "stream": True,
+        }
+        payload.update(_upstream_extra_body())
     req = urllib.request.Request(
         UPSTREAM_API_BASE + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -520,29 +620,96 @@ def _api_deltas(question: str, level: int, history: list[dict]):
             detail = exc.read().decode("utf-8", "ignore")[:300]
         except Exception:
             pass
-        logger.error("[site] 上游 API 返回 HTTP %s: %s", exc.code, _scrub(detail))
-        raise _map_http_error(exc.code) from None
+        up_code = _upstream_error_code(detail)
+        logger.error(
+            "[site] 上游 API(%s) 返回 HTTP %s code=%s: %s", model, exc.code, up_code or "-", _scrub(detail)
+        )
+        _state["upstream_error"] = {
+            "http": exc.code,
+            "code": up_code or None,
+            "model": model,
+            "at": int(time.time()),
+        }
+        raise _map_http_error(exc.code, up_code) from None
     except UpstreamError:
         raise
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         if isinstance(reason, (TimeoutError, socket.timeout)):
-            logger.error("[site] 上游 API 超时")
+            logger.error("[site] 上游 API 超时 model=%s", model)
             raise UpstreamError(
-                "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+                "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}, retryable=True
             ) from None
         logger.error("[site] 上游 API 连接失败: %s", type(reason).__name__)
-        raise UpstreamError("upstream_unreachable", "暂时连不上 AI 服务，请稍后再试。", 502) from None
-    except (TimeoutError, socket.timeout):
-        logger.error("[site] 上游 API 读取超时")
         raise UpstreamError(
-            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+            "upstream_unreachable", "暂时连不上 AI 服务，请稍后再试。", 502, retryable=True
+        ) from None
+    except (TimeoutError, socket.timeout):
+        logger.error("[site] 上游 API 读取超时 model=%s", model)
+        raise UpstreamError(
+            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}, retryable=True
         ) from None
     except Exception as exc:
         logger.error("[site] 上游 API 调用失败: %s", type(exc).__name__)
-        raise UpstreamError("upstream_error", "AI 服务调用失败，请稍后再试。", 502) from None
+        raise UpstreamError("upstream_error", "AI 服务调用失败，请稍后再试。", 502, retryable=produced) from None
     if not produced:
-        yield "（模型没有给出回答，请换个问法试试）"
+        raise UpstreamError(
+            "upstream_empty", "模型没有给出回答，请换个问法试试。", 502, retryable=True
+        )
+    _state["upstream_error"] = None
+
+
+def _api_deltas(question: str, level: int, history: list[dict]):
+    """云端生成：主模型限流/过载时按退避重试，仍失败则降级到后备模型。
+
+    只在「尚未向用户输出任何正文」时重试/降级，避免内容重复。
+    """
+    messages = build_messages(question, level, history)
+    models = _api_models()
+    if not models:
+        raise UpstreamError(
+            "upstream_config", "AI 服务配置异常（模型或接口地址不可用），请联系站点管理员。", 503
+        )
+    last_err: UpstreamError | None = None
+    for mi, model in enumerate(models):
+        has_next = mi + 1 < len(models)
+        attempt = 0
+        while attempt <= UPSTREAM_RETRIES:
+            produced = False
+            try:
+                for piece in _api_stream_once(model, messages, level, fallback=mi > 0):
+                    produced = True
+                    yield piece
+                return
+            except UpstreamError as exc:
+                last_err = exc
+                if produced:
+                    raise  # 已经输出正文，重试会造成重复内容
+                if exc.code == "upstream_auth":
+                    raise  # 密钥/权限问题换模型无济于事
+                attempt += 1
+                can_retry_same = exc.retryable and attempt <= UPSTREAM_RETRIES
+                if can_retry_same:
+                    wait = min(8.0, UPSTREAM_RETRY_BACKOFF * attempt)
+                    logger.warning(
+                        "[site] 上游模型 %s 第 %d 次失败 code=%s，%.1fs 后重试",
+                        model, attempt, exc.code, wait,
+                    )
+                    if wait > 0:
+                        time.sleep(wait)
+                    continue
+                if has_next:
+                    wait = min(5.0, UPSTREAM_RETRY_BACKOFF)
+                    logger.warning(
+                        "[site] 上游模型 %s 放弃（code=%s），%.1fs 后降级到 %s",
+                        model, exc.code, wait, models[mi + 1],
+                    )
+                    if wait > 0:
+                        time.sleep(wait)
+                    break
+                raise
+    assert last_err is not None
+    raise last_err
 
 
 def _deltas(question: str, level: int, history: list[dict]):
@@ -680,6 +847,14 @@ async def api_status() -> dict:
             "temperature": _cloud_temperature(),
             "timeout": int(UPSTREAM_TIMEOUT),
         },
+        # 上游诊断：当前模型链、重试次数、最近一次上游错误（只含数字码与时间，不含密钥/正文）
+        "upstream": {
+            "models": _api_models(),
+            "retries": UPSTREAM_RETRIES,
+            "last_error": _state.get("upstream_error"),
+        }
+        if MODE == "api"
+        else None,
         "version": APP_VERSION,
     }
     if DEBUG and _state.get("error_detail"):

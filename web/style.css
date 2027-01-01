@@ -852,3 +852,26 @@ a:focus-visible {
     display: none;
   }
 }
+
+/* 无 JS 时的静态说明（仅搜索引擎与禁用脚本的访问者可见） */
+.seo-intro {
+  max-width: 680px;
+  margin: 48px auto;
+  padding: 0 20px;
+  text-align: center;
+  color: var(--text-soft);
+  font-family: var(--font);
+}
+
+.seo-intro h2 {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 12px;
+}
+
+.seo-intro p {
+  font-size: 14px;
+  line-height: 1.8;
+  margin: 0;
+}

@@ -16,10 +16,12 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 
 ## 部署到 Render（免费）
 
-1. 把本仓库推送到 GitLab（公开或私有均可）。
-2. Render 控制台 → New → Blueprint → 选择本仓库 → 填入 `UPSTREAM_API_KEY` → Apply。
-   或 New → Web Service → 选择本仓库 → Runtime 选 Docker → 手动添加下列环境变量。
-3. 环境变量：
+仓库地址：<https://github.com/kee972219-cmyk/ai-solver-site>（公开仓库，无密钥）
+
+1. Render 控制台 → **New → Web Service → Public Git Repository**。
+2. 填 `https://github.com/kee972219-cmyk/ai-solver-site`（只支持 GitHub / GitLab / Bitbucket，不支持 Gitee）。
+3. Language 选 Docker，Instance 选 Free，Health Check Path 填 `/healthz`。
+4. 环境变量填 6 项（Public Git Repository 不读取 render.yaml，需手填）：
 
 | 变量 | 值 |
 |---|---|
@@ -28,12 +30,8 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `SITE_TRUST_PROXY` | `1` |
 | `UPSTREAM_API_BASE` | `https://open.bigmodel.cn/api/paas/v4` |
 | `UPSTREAM_MODEL` | `glm-4-flash-250414` |
-| `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
+| `UPSTREAM_API_KEY` | 智谱标准 API Key（只填在 Render 后台，勿提交仓库） |
 
-4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。
+5. Create Web Service，等首次构建完成后访问 `https://<服务名>.onrender.com`。
 
-## 说明
-
-- 免费实例无访问约 15 分钟后休眠，首次访问需要等 30~60 秒冷启动；
-- 监听端口取平台注入的 `PORT`，未注入时默认 8787；
-- 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中。
+> 注意：本机到 github.com 的 git 协议受网络干扰，若无法 `git push`，可改用 GitHub REST API 创建提交。

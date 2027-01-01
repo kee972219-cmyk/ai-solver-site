@@ -2,7 +2,7 @@
 # UPSTREAM_API_KEY 用 sync: false：不写入仓库，创建时在 Render 控制台填写
 services:
   - type: web
-    name: ai-solver-site
+    name: tipoplan
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: free

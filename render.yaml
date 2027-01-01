@@ -33,5 +33,9 @@ services:
         value: "1.5"
       - key: UPSTREAM_FALLBACK_MODELS
         value: "glm-4.5-flash,glm-4-flash-250414"
+      - key: STATS_GITHUB_REPO
+        value: kee972219-cmyk/ai-solver-site
+      - key: STATS_GITHUB_TOKEN
+        sync: false
       - key: UPSTREAM_API_KEY
         sync: false

@@ -28,6 +28,7 @@
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import logging
@@ -41,7 +42,9 @@ import urllib.error
 import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -58,7 +61,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -111,6 +114,21 @@ UPSTREAM_FALLBACK_MODELS = os.environ.get("UPSTREAM_FALLBACK_MODELS", "").strip(
 UPSTREAM_FALLBACK_MAX_TOKENS = os.environ.get("UPSTREAM_FALLBACK_MAX_TOKENS", "").strip()
 UPSTREAM_FALLBACK_TEMPERATURE = os.environ.get("UPSTREAM_FALLBACK_TEMPERATURE", "").strip()
 UPSTREAM_FALLBACK_EXTRA_BODY = os.environ.get("UPSTREAM_FALLBACK_EXTRA_BODY", "").strip()
+
+# ---------------- 全站累计解题次数 ----------------
+# 每次「成功给出回答」的解题 +1，页面底部显示「全网已累计解答 N 次」，/api/stats 可查。
+#   STATS_GITHUB_REPO   持久化仓库 owner/repo；与 STATS_GITHUB_TOKEN 同时设置才启用持久化
+#                       （数据写在仓库的 stats 分支 data/stats.json，每次强制单提交、不污染 main 历史）
+#   STATS_GITHUB_TOKEN  GitHub 令牌（只需该仓库 Contents: Read and write）；不设则仅内存计数（重启归零）
+#   STATS_GITHUB_API    GitHub API 基址，仅测试用
+#   STATS_FILE          计数文件路径（stats 分支内），默认 data/stats.json
+#   STATS_SYNC_INTERVAL 两次回写远端的最小间隔（秒）；期间的增量累积到下次一起写，默认 30
+STATS_GITHUB_REPO = os.environ.get("STATS_GITHUB_REPO", "").strip()
+STATS_GITHUB_TOKEN = os.environ.get("STATS_GITHUB_TOKEN", "").strip()
+STATS_GITHUB_API = os.environ.get("STATS_GITHUB_API", "https://api.github.com").strip().rstrip("/")
+STATS_FILE = os.environ.get("STATS_FILE", "data/stats.json").strip() or "data/stats.json"
+STATS_SYNC_INTERVAL = max(0.0, float(os.environ.get("STATS_SYNC_INTERVAL", "30") or "30"))
+STATS_BRANCH = "stats"
 
 # ---------------- 运行状态 ----------------
 _state: dict = {
@@ -728,6 +746,192 @@ def _collect(question: str, level: int, history: list[dict]) -> str:
         gen.close()
 
 
+# ---------------- 全站累计解题次数 ----------------
+def _new_stats_state() -> dict:
+    return {
+        "solve_total": 0,   # 对外展示的累计解题次数
+        "synced_total": 0,  # 最近一次成功同步到远端时的数值
+        "loaded": False,    # 是否已尝试加载远端计数
+        "loading": False,
+        "load_ok": False,   # 远端计数加载成功（或未启用持久化）才允许回写，避免覆盖远端大值
+        "persisted": False, # 最近一次是否已持久化到远端
+        "syncing": False,
+        "last_sync_ts": 0.0,
+        "updated_at": None,
+        "last_error": None,
+    }
+
+
+_stats_lock = threading.Lock()
+_stats: dict = _new_stats_state()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _stats_enabled() -> bool:
+    return bool(STATS_GITHUB_REPO and STATS_GITHUB_TOKEN)
+
+
+def _github_api(method: str, path: str, payload: dict | None = None, timeout: float = 10.0) -> dict:
+    """调用 GitHub REST API（仅后台线程使用；令牌只进请求头，不写日志）。"""
+    url = STATS_GITHUB_API + path
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ai-solver-site-stats",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Authorization": f"Bearer {STATS_GITHUB_TOKEN}",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
+    return json.loads(body.decode("utf-8")) if body else {}
+
+
+def _stats_contents_path() -> str:
+    return f"/repos/{STATS_GITHUB_REPO}/contents/{quote(STATS_FILE, safe='/')}?ref={STATS_BRANCH}"
+
+
+def _stats_schedule_sync() -> None:
+    threading.Thread(target=_stats_sync, daemon=True, name="stats-sync").start()
+
+
+def _stats_load() -> None:
+    """读取远端累计计数（每进程一次）；失败则本次进程只做内存计数、绝不回写。"""
+    remote = 0
+    updated_at = None
+    ok = False
+    if not _stats_enabled():
+        ok = True
+    else:
+        try:
+            obj = _github_api("GET", _stats_contents_path())
+            raw = base64.b64decode(obj.get("content") or "").decode("utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            remote = max(0, int(data.get("solve_total") or 0))
+            updated_at = data.get("updated_at") or None
+            ok = True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:  # stats 分支或文件还不存在：从 0 开始
+                ok = True
+            else:
+                logger.warning("[stats] 读取远端计数失败：HTTP %s，本次进程仅内存计数", exc.code)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[stats] 读取远端计数失败：%s，本次进程仅内存计数", type(exc).__name__)
+    schedule = False
+    with _stats_lock:
+        delta = _stats["solve_total"] - _stats["synced_total"]  # 加载前本进程已累计的增量
+        _stats["synced_total"] = remote
+        _stats["solve_total"] = remote + delta
+        _stats["loaded"] = True
+        _stats["loading"] = False
+        _stats["load_ok"] = ok
+        _stats["persisted"] = ok and _stats_enabled()
+        if ok and updated_at:
+            _stats["updated_at"] = updated_at
+        if ok and _stats_enabled() and delta > 0 and not _stats["syncing"]:
+            _stats["syncing"] = True
+            schedule = True
+    if schedule:
+        _stats_schedule_sync()
+
+
+def _stats_ensure_loaded() -> None:
+    with _stats_lock:
+        if _stats["loaded"] or _stats["loading"]:
+            return
+        _stats["loading"] = True
+    threading.Thread(target=_stats_load, daemon=True, name="stats-load").start()
+
+
+def _stats_write_remote(total: int) -> str:
+    """把累计值写入 stats 分支（无父提交 + 强制更新：仓库历史始终只有一个计数提交）。"""
+    updated_at = _now_iso()
+    body = json.dumps({"solve_total": total, "updated_at": updated_at}, ensure_ascii=False)
+    base = f"/repos/{STATS_GITHUB_REPO}/git"
+    blob = _github_api("POST", f"{base}/blobs", {"content": body, "encoding": "utf-8"})
+    tree = _github_api(
+        "POST",
+        f"{base}/trees",
+        {"tree": [{"path": STATS_FILE, "mode": "100644", "type": "blob", "sha": blob["sha"]}]},
+    )
+    commit = _github_api(
+        "POST",
+        f"{base}/commits",
+        {"message": f"stats: solve_total={total}", "tree": tree["sha"], "parents": []},
+    )
+    ref_path = f"/repos/{STATS_GITHUB_REPO}/git/refs/heads/{STATS_BRANCH}"
+    try:
+        _github_api("PATCH", ref_path, {"sha": commit["sha"], "force": True})
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422:  # 422 = 分支还不存在，创建它
+            raise
+        _github_api("POST", f"{base}/refs", {"ref": f"refs/heads/{STATS_BRANCH}", "sha": commit["sha"]})
+    return updated_at
+
+
+def _stats_sync() -> None:
+    """后台把当前累计值写回远端；失败保留增量，下次再试。"""
+    with _stats_lock:
+        total = _stats["solve_total"]
+    ok = False
+    updated_at = None
+    try:
+        updated_at = _stats_write_remote(total)
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        err = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+        logger.warning("[stats] 回写远端计数失败：%s（增量保留，下次重试）", err)
+    with _stats_lock:
+        _stats["syncing"] = False
+        _stats["last_sync_ts"] = time.time()
+        if ok:
+            _stats["synced_total"] = max(_stats["synced_total"], total)
+            _stats["persisted"] = True
+            _stats["updated_at"] = updated_at
+            _stats["last_error"] = None
+        else:
+            _stats["persisted"] = False
+            _stats["last_error"] = "sync_failed"
+
+
+def _record_solve() -> int:
+    """一次解题成功（完整给出回答）：累计 +1，并按间隔异步回写远端。"""
+    _stats_ensure_loaded()
+    start = False
+    with _stats_lock:
+        _stats["solve_total"] += 1
+        total = _stats["solve_total"]
+        if (
+            _stats["loaded"]
+            and _stats["load_ok"]
+            and _stats_enabled()
+            and not _stats["syncing"]
+            and _stats["solve_total"] > _stats["synced_total"]
+            and (time.time() - _stats["last_sync_ts"]) >= STATS_SYNC_INTERVAL
+        ):
+            _stats["syncing"] = True
+            start = True
+    if start:
+        _stats_schedule_sync()
+    return total
+
+
+def _stats_snapshot() -> dict:
+    _stats_ensure_loaded()
+    with _stats_lock:
+        return {
+            "solve_total": _stats["solve_total"],
+            "persisted": bool(_stats["persisted"]),
+            "storage": "github" if _stats_enabled() else "memory",
+            "updated_at": _stats["updated_at"],
+        }
+
+
 def _sse(obj: dict) -> bytes:
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
 
@@ -767,6 +971,10 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
         else:
             for delta in _deltas(question, level, history):
                 yield _sse({"type": "delta", "text": delta})
+        try:
+            _record_solve()
+        except Exception:  # noqa: BLE001
+            logger.exception("[stats] 记录解题次数失败")
         yield _sse({"type": "done", "elapsed_ms": int((time.time() - t0) * 1000)})
     except UpstreamError as exc:
         logger.error("[site] 生成失败（上游）code=%s", exc.code)
@@ -789,6 +997,7 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
 async def lifespan(_app: FastAPI):
     if AUTOLOAD:
         threading.Thread(target=_load_model, daemon=True, name="model-loader").start()
+    _stats_ensure_loaded()
     yield
 
 
@@ -856,11 +1065,18 @@ async def api_status() -> dict:
         }
         if MODE == "api"
         else None,
+        "solve_total": _stats["solve_total"],
         "version": APP_VERSION,
     }
     if DEBUG and _state.get("error_detail"):
         payload["error_detail"] = _state["error_detail"]
     return payload
+
+
+@app.get("/api/stats")
+async def api_stats() -> dict:
+    """全网累计解题次数（页面底部展示；站长也可直接看）。"""
+    return _stats_snapshot()
 
 
 @app.post("/api/ask")
@@ -886,6 +1102,11 @@ async def api_ask(request: Request) -> dict:
         raise ApiError(exc.status_code, exc.code, exc.message, headers=exc.headers) from exc
     finally:
         slot.release()
+    if answer:
+        try:
+            await run_in_threadpool(_record_solve)
+        except Exception:  # noqa: BLE001
+            logger.exception("[stats] 记录解题次数失败")
     return {
         "answer": answer or "（模型没有给出回答，请换个问法试试）",
         "elapsed_ms": int((time.time() - t0) * 1000),

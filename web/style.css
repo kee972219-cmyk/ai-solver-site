@@ -752,6 +752,19 @@ button {
   color: var(--muted);
 }
 
+.site-stats {
+  margin: 3px 0 0;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.site-stats strong {
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
 /* ---------------- 动画 ---------------- */
 @keyframes rise {
   from {

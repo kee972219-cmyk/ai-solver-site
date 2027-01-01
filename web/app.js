@@ -17,6 +17,8 @@
     status: $('status'),
     statusText: $('statusText'),
     notice: $('notice'),
+    siteStats: $('siteStats'),
+    solveTotal: $('solveTotal'),
   };
 
   const state = {
@@ -424,6 +426,7 @@
         } else if (event.type === 'done') {
           finished = true;
           view.finish({ elapsedMs: event.elapsed_ms ?? null });
+          refreshStats();
         } else if (event.type === 'error') {
           finished = true;
           failed = true;
@@ -534,6 +537,26 @@
     statusTimer = setTimeout(refreshStatus, delay);
   }
 
+  // ---------------- 全网累计解题次数 ----------------
+  function renderStats(total) {
+    if (!els.siteStats || !els.solveTotal) return;
+    const n = Number(total);
+    if (!Number.isFinite(n) || n < 0) return;
+    els.solveTotal.textContent = Math.floor(n).toLocaleString('zh-CN');
+    els.siteStats.hidden = false;
+  }
+
+  async function refreshStats() {
+    try {
+      const resp = await fetch('/api/stats', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderStats(data.solve_total);
+    } catch (_) {
+      /* 计数仅作展示，失败静默 */
+    }
+  }
+
   // ---------------- 新对话 ----------------
   function resetConversation() {
     if (state.controller) {
@@ -608,4 +631,5 @@
   autoGrow();
   updateCounter();
   refreshStatus();
+  refreshStats();
 })();

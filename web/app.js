@@ -112,7 +112,7 @@
         const isStep = /^\s*\d+\s*[.、]/.test(line);
         let html = line
           .replace(
-            /^(\s*)(思路|解析|复核|答案|知识点|注意|提示|解|证明)(\s*[:：])/,
+            /^(\s*)(教材依据|教材知识点|二级结论|易错与质疑点|易错点|质疑点|思路|解析|复核|答案|知识点|注意|提示|总结|解|证明)(\s*[:：])/,
             '$1<span class="label">$2$3</span>'
           )
           .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
@@ -126,6 +126,32 @@
         return `<div class="line">${html}</div>`;
       })
       .join('');
+  }
+
+  // 给每个编号步骤加「追问这一步」按钮（流式结束后调用，避免反复重建）
+  function decorateSteps(content) {
+    content.querySelectorAll('.line.step').forEach((line) => {
+      if (line.querySelector('.step-ask')) return;
+      const match = (line.textContent || '').match(/^\s*(\d+)\s*[.、]\s*(.*)$/);
+      if (!match) return;
+      const stepNo = match[1];
+      const fullText = (match[2] || '').replace(/\s+/g, ' ').trim();
+      const snippet = fullText.slice(0, 60) + (fullText.length > 60 ? '…' : '');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'step-ask';
+      btn.textContent = '追问这一步';
+      btn.title = `针对第 ${stepNo} 步提问`;
+      btn.addEventListener('click', () => {
+        els.input.value = `关于第 ${stepNo} 步「${snippet}」：为什么这样做？`;
+        autoGrow();
+        updateCounter();
+        els.input.focus();
+        els.input.setSelectionRange(els.input.value.length, els.input.value.length);
+        showNotice('已填入追问，可改成你想问的问题后发送。');
+      });
+      line.appendChild(btn);
+    });
   }
 
   // ---------------- 提示条 ----------------
@@ -253,6 +279,7 @@
         }
         metaInfo.textContent = `${note ? note + ' · ' : ''}用时 ${secs}s`;
         if (raw.trim()) {
+          decorateSteps(content);
           copyBtn.hidden = false;
           copyBtn.addEventListener('click', async () => {
             try {

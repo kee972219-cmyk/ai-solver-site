@@ -4,19 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#4f46e5">
-  <title>AI 数学解题助手 · 分步讲解</title>
-  <meta name="description" content="面向中小学数学的 AI 解题助手：输入题目，给出思路、分步解析、复核与答案，支持追问。">
+  <title>资深数学老师 · AI 分步精讲</title>
+  <meta name="description" content="资深数学老师式 AI 讲解：回归教材、分步精讲、二级结论推导、易错点提示，每一步都能追问。">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div class="app">
     <header class="topbar">
-      <a class="brand" href="/" aria-label="AI 数学解题助手首页">
+      <a class="brand" href="/" aria-label="资深数学老师首页">
         <span class="logo" aria-hidden="true">∑</span>
         <span class="brand-text">
-          <strong>AI 数学解题助手</strong>
-          <small>中小学数学 · 分步讲解 · 可追问</small>
+          <strong>资深数学老师</strong>
+          <small>回归教材 · 二级结论推导 · 每步可追问</small>
         </span>
       </a>
       <div class="status" id="status" data-state="loading" role="status" aria-live="polite">
@@ -27,9 +27,9 @@
 
     <main class="chat" id="chat" aria-live="polite">
       <section class="welcome" id="welcome">
-        <div class="welcome-badge">AI 老师在线</div>
-        <h2>把不会的题发给我，<br class="br-mobile">一步步讲清楚</h2>
-        <p class="lead">输入题目文字（可带选项），选择「启发提示 / 关键思路 / 完整解析」。我会给出思路、分步解析、复核与答案，还可以继续追问。</p>
+        <div class="welcome-badge">资深数学老师在线</div>
+        <h2>把不会的题发给我，<br class="br-mobile">每一步都讲透</h2>
+        <p class="lead">我会先标出教材依据，再给思路和分步解析：用到的二级结论会写明推导与适用条件，容易出错和被质疑的地方会单独标出。每一步都可以点「追问这一步」，我像老师一样单独给你讲。</p>
         <div class="samples" aria-label="示例题目">
           <button type="button" class="sample" data-sample="小明买了 3 本练习本和 2 支钢笔，共花了 28 元。已知每支钢笔 8 元，求每本练习本多少元？">
             <span class="sample-tag">小学</span>
@@ -54,7 +54,7 @@
           <div class="levels" role="radiogroup" aria-label="回答详细程度">
             <button type="button" class="level" data-level="1" role="radio" aria-checked="false">启发提示</button>
             <button type="button" class="level" data-level="2" role="radio" aria-checked="false">关键思路</button>
-            <button type="button" class="level is-active" data-level="3" role="radio" aria-checked="true">完整解析</button>
+            <button type="button" class="level is-active" data-level="3" role="radio" aria-checked="true">名师精讲</button>
           </div>
           <button type="button" class="ghost" id="newChat">新对话</button>
         </div>
@@ -68,7 +68,7 @@
           </div>
         </div>
       </form>
-      <p class="disclaimer">回答由 AI 生成，仅作学习参考；请结合课本与老师讲解核对。</p>
+      <p class="disclaimer">回答由 AI 模拟资深数学老师生成，仅作学习参考；请结合教材与任课老师核对。</p>
     </footer>
   </div>
   <script src="/app.js" defer></script>

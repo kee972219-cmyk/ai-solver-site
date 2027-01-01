@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import queue
+import re
 import socket
 import sys
 import threading
@@ -62,7 +63,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -90,31 +91,37 @@ ENABLE_DOCS = os.environ.get("SITE_ENABLE_DOCS", "0") == "1"
 UPSTREAM_API_BASE = os.environ.get("UPSTREAM_API_BASE", "").strip().rstrip("/")
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
 UPSTREAM_MODEL = os.environ.get("UPSTREAM_MODEL", "").strip()
-UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "120"))
+UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "240"))
 # 可选：追加到 /chat/completions 请求体的 JSON 对象字符串，例如 {"enable_thinking": false}
 # 用于各家模型的开关参数（Qwen 混合思考模型需关闭思考，否则只产出 reasoning_content 导致前端空白）
 UPSTREAM_EXTRA_BODY = os.environ.get("UPSTREAM_EXTRA_BODY", "").strip()
 # 思考型模型（GLM-5.x 等）适配：
-#   UPSTREAM_MAX_TOKENS  覆盖各档 max_tokens，支持 "8192" 或三档 "1024,2048,8192"
-#                        （思考 token 也计入 max_tokens，思考模型需要更大的上限）
+#   UPSTREAM_MAX_TOKENS  覆盖各档 max_tokens，支持 "8192" 或三档 "1024,2048,16384"
+#                        （思考 token 也计入 max_tokens，思考模型需要更大的上限；
+#                          L3=16384 避免长题在答案行之前被截断，2027-01-01 线上实测 8192 截断 2/41）
 #   UPSTREAM_TEMPERATURE 覆盖温度；不设时沿用 0（GLM-5.x 官方推荐 1.0）
 #   SITE_SSE_HEARTBEAT   思考期间 SSE 注释心跳间隔秒数，避免长时间无输出被中间代理断开
-UPSTREAM_MAX_TOKENS = os.environ.get("UPSTREAM_MAX_TOKENS", "").strip()
+UPSTREAM_MAX_TOKENS = os.environ.get("UPSTREAM_MAX_TOKENS", "1024,2048,16384").strip()
 UPSTREAM_TEMPERATURE = os.environ.get("UPSTREAM_TEMPERATURE", "").strip()
 SSE_HEARTBEAT = float(os.environ.get("SITE_SSE_HEARTBEAT", "5") or "5")
 # 上游限流/过载时的韧性（免费模型高峰期经常 429/1302/1305）：
-#   UPSTREAM_RETRIES         同一模型在「尚未输出正文」时遇到可重试错误的重试次数，默认 2（即最多 3 次）
-#   UPSTREAM_RETRY_BACKOFF   第 n 次重试前等待 n * 该秒数（默认 1.5，上限 8 秒）
+#   UPSTREAM_RETRIES         同一模型在「尚未输出正文」时遇到可重试错误的重试次数，默认 4（即最多 5 次）
+#   UPSTREAM_RETRY_BACKOFF   第 n 次重试前等待 n * 该秒数（默认 2.5，上限 8 秒）
 #   UPSTREAM_FALLBACK_MODELS 逗号分隔的后备模型；主模型限流/额度用尽时按顺序降级（同一 Key 与 Base）
 #                            建议 glm-4.5-flash,glm-4-flash-250414（先同代免费模型，再老模型兜底）
-UPSTREAM_RETRIES = max(0, int(os.environ.get("UPSTREAM_RETRIES", "2") or "0"))
-UPSTREAM_RETRY_BACKOFF = max(0.0, float(os.environ.get("UPSTREAM_RETRY_BACKOFF", "1.5") or "0"))
+#                            实测降级后正确率远低于主模型（3/9 vs 29/32），所以宁可多等几轮再降级
+UPSTREAM_RETRIES = max(0, int(os.environ.get("UPSTREAM_RETRIES", "4") or "0"))
+UPSTREAM_RETRY_BACKOFF = max(0.0, float(os.environ.get("UPSTREAM_RETRY_BACKOFF", "2.5") or "0"))
 UPSTREAM_FALLBACK_MODELS = os.environ.get("UPSTREAM_FALLBACK_MODELS", "").strip()
-# 后备模型通常更老、能力更弱，沿用「思考模型之前」的老参数（提示词表 max_tokens、温度 0、无思考开关）；
-# 需要时可用下面三项单独覆盖后备模型（都留空即用默认）
+# 后备模型沿用温度 0；max_tokens 默认与主模型同档（不额外收紧，避免后备模型写到一半被截断）。
+# 智谱接口下后备模型默认关闭思考（{"thinking":{"type":"disabled"}}）：实测 glm-4.5-flash 开着思考时
+# 120 秒才写 200 多字就被 max_tokens 截断在答案行之前；需要时可用下面三项显式覆盖。
 UPSTREAM_FALLBACK_MAX_TOKENS = os.environ.get("UPSTREAM_FALLBACK_MAX_TOKENS", "").strip()
 UPSTREAM_FALLBACK_TEMPERATURE = os.environ.get("UPSTREAM_FALLBACK_TEMPERATURE", "").strip()
 UPSTREAM_FALLBACK_EXTRA_BODY = os.environ.get("UPSTREAM_FALLBACK_EXTRA_BODY", "").strip()
+# 首轮回答被 max_tokens 截断（或没写出「答案：」行）时，用同一模型补一次收尾结论（关思考、512 token）；
+# 设为 0 关闭。2027-01-01 线上实测 8192 上限时 2/41 题截断在答案行之前。
+FINALIZE_ENABLED = os.environ.get("SITE_FINALIZE_ANSWER", "1").strip().lower() not in ("0", "false", "no")
 
 # ---------------- 全站累计解题次数 ----------------
 # 每次「成功给出回答」的解题 +1，页面底部显示「全网已累计解答 N 次」，/api/stats 可查。
@@ -464,8 +471,17 @@ def _upstream_extra_body() -> dict:
     return _parse_extra_body(UPSTREAM_EXTRA_BODY, "UPSTREAM_EXTRA_BODY")
 
 
+def _zhipu_api() -> bool:
+    """当前是否走智谱（BigModel / z.ai）接口：其 glm-4.5+ 模型支持 thinking 开关。"""
+    base = UPSTREAM_API_BASE.lower()
+    return "bigmodel.cn" in base or "z.ai" in base
+
+
 def _fallback_extra_body() -> dict:
-    return _parse_extra_body(UPSTREAM_FALLBACK_EXTRA_BODY, "UPSTREAM_FALLBACK_EXTRA_BODY")
+    if UPSTREAM_FALLBACK_EXTRA_BODY:
+        return _parse_extra_body(UPSTREAM_FALLBACK_EXTRA_BODY, "UPSTREAM_FALLBACK_EXTRA_BODY")
+    # 智谱后备模型默认关思考：避免思考 token 吃掉 max_tokens，正文还没写到「答案：」就被截断
+    return {"thinking": {"type": "disabled"}} if _zhipu_api() else {}
 
 
 def _scrub(text: str) -> str:
@@ -561,7 +577,10 @@ def _cloud_temperature() -> float:
 
 
 def _fallback_max_tokens(level: int) -> int:
-    return _parse_max_tokens(UPSTREAM_FALLBACK_MAX_TOKENS, level, "UPSTREAM_FALLBACK_MAX_TOKENS")
+    """后备模型 max_tokens：未单独设置时与主模型同档（不收紧上限，避免写到一半被截断）。"""
+    if UPSTREAM_FALLBACK_MAX_TOKENS:
+        return _parse_max_tokens(UPSTREAM_FALLBACK_MAX_TOKENS, level, "UPSTREAM_FALLBACK_MAX_TOKENS")
+    return _cloud_max_tokens(level)
 
 
 def _fallback_temperature() -> float:
@@ -592,26 +611,28 @@ def _upstream_error_code(detail: str) -> str:
     return ""
 
 
-def _api_stream_once(model: str, messages: list[dict], level: int, fallback: bool = False):
-    """向云端发一次流式请求；失败抛 UpstreamError（retryable 表示是否值得重试/降级）。"""
-    if fallback:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": _fallback_temperature(),
-            "max_tokens": _fallback_max_tokens(level),
-            "stream": True,
-        }
-        payload.update(_fallback_extra_body())
-    else:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": _cloud_temperature(),
-            "max_tokens": _cloud_max_tokens(level),
-            "stream": True,
-        }
-        payload.update(_upstream_extra_body())
+def _api_call_once(
+    model: str,
+    messages: list[dict],
+    *,
+    temperature: float,
+    max_tokens: int,
+    extra_body: dict,
+    timeout: float | None = None,
+    stat: dict | None = None,
+):
+    """向云端发一次流式请求；失败抛 UpstreamError（retryable 表示是否值得重试/降级）。
+
+    stat 用于回传 finish_reason（供调用方判断是否被 max_tokens 截断）。
+    """
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    payload.update(extra_body)
     req = urllib.request.Request(
         UPSTREAM_API_BASE + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -624,7 +645,7 @@ def _api_stream_once(model: str, messages: list[dict], level: int, fallback: boo
     )
     produced = False
     try:
-        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout or UPSTREAM_TIMEOUT) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", "ignore").strip()
                 if not line.startswith("data:"):
@@ -639,7 +660,10 @@ def _api_stream_once(model: str, messages: list[dict], level: int, fallback: boo
                 choices = obj.get("choices") or []
                 if not choices:
                     continue
-                piece = (choices[0].get("delta") or {}).get("content") or ""
+                choice = choices[0]
+                if stat is not None and choice.get("finish_reason"):
+                    stat["finish_reason"] = choice.get("finish_reason")
+                piece = (choice.get("delta") or {}).get("content") or ""
                 if piece:
                     produced = True
                     yield piece
@@ -688,11 +712,87 @@ def _api_stream_once(model: str, messages: list[dict], level: int, fallback: boo
     _state["upstream_error"] = None
 
 
+# 截断/缺答案时的收尾提示：只让模型补一行最终结论，不再重复解析
+FINALIZE_PROMPT = (
+    "你上一次的回答因篇幅限制被截断（或还没有写出最终结论）。"
+    "不要重复解析过程，只输出一行最终结论，格式严格为：答案：X"
+    "（选择题只写选项字母，如「答案：B」；解答题写最终结果）。"
+)
+FINALIZE_MAX_TOKENS = 512
+
+
+def _api_stream_once(
+    model: str, messages: list[dict], level: int, fallback: bool = False, stat: dict | None = None
+):
+    """按主模型/后备模型各自参数发起一次流式请求。"""
+    if fallback:
+        return _api_call_once(
+            model,
+            messages,
+            temperature=_fallback_temperature(),
+            max_tokens=_fallback_max_tokens(level),
+            extra_body=_fallback_extra_body(),
+            stat=stat,
+        )
+    return _api_call_once(
+        model,
+        messages,
+        temperature=_cloud_temperature(),
+        max_tokens=_cloud_max_tokens(level),
+        extra_body=_upstream_extra_body(),
+        stat=stat,
+    )
+
+
+def _has_answer_line(text: str) -> bool:
+    return bool(re.search(r"答案\s*[:：]", text))
+
+
+def _api_finalize(
+    model: str, question: str, level: int, history: list[dict], partial: str, fallback: bool
+) -> str:
+    """回答被截断或没写出「答案：」行时，用同一模型补一次收尾结论（关思考、短上限）。
+
+    任何失败都返回空串（已流出的正文照常展示），绝不因为收尾失败影响主流程。
+    """
+    messages = build_messages(question, level, history)
+    tail = partial[-4000:] if len(partial) > 4000 else partial
+    messages = [
+        *messages,
+        {"role": "assistant", "content": tail},
+        {"role": "user", "content": FINALIZE_PROMPT},
+    ]
+    extra = {"thinking": {"type": "disabled"}} if _zhipu_api() else {}
+    try:
+        chunks: list[str] = []
+        for piece in _api_call_once(
+            model,
+            messages,
+            temperature=0,
+            max_tokens=FINALIZE_MAX_TOKENS,
+            extra_body=extra,
+            timeout=min(UPSTREAM_TIMEOUT, 120.0),
+            stat={},
+        ):
+            chunks.append(piece)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[site] 收尾补答案失败 model=%s: %s", model, type(exc).__name__)
+        return ""
+    text = "".join(chunks).strip()
+    if not text:
+        return ""
+    if not _has_answer_line(text):
+        text = "答案：" + text.lstrip("：: ")
+    logger.info("[site] 回答被截断/缺答案行，已用 %s 补出最终答案", model)
+    return text
+
+
 def _api_deltas(question: str, level: int, history: list[dict], meta: dict | None = None):
     """云端生成：主模型限流/过载时按退避重试，仍失败则降级到后备模型。
 
     只在「尚未向用户输出任何正文」时重试/降级，避免内容重复。
-    meta 记录本次实际产出答案的模型（model）与是否走了降级（fallback）。
+    正常结束后若首轮回答缺少「答案：」行（多因 max_tokens 截断），再用同一模型补一次最终结论。
+    meta 记录本次实际产出答案的模型（model）、是否走了降级（fallback）、是否做了收尾补答案（finalized）。
     """
     messages = build_messages(question, level, history)
     models = _api_models()
@@ -706,13 +806,23 @@ def _api_deltas(question: str, level: int, history: list[dict], meta: dict | Non
         attempt = 0
         while attempt <= UPSTREAM_RETRIES:
             produced = False
+            stat: dict = {}
+            parts: list[str] = []
             try:
-                for piece in _api_stream_once(model, messages, level, fallback=mi > 0):
+                for piece in _api_stream_once(model, messages, level, fallback=mi > 0, stat=stat):
                     produced = True
+                    parts.append(piece)
                     yield piece
                 if meta is not None:
                     meta["model"] = model
                     meta["fallback"] = mi > 0
+                text = "".join(parts)
+                if FINALIZE_ENABLED and not history and text and not _has_answer_line(text):
+                    rescued = _api_finalize(model, question, level, history, text, mi > 0)
+                    if rescued:
+                        yield "\n\n" + rescued
+                        if meta is not None:
+                            meta["finalized"] = True
                 return
             except UpstreamError as exc:
                 last_err = exc
@@ -1056,6 +1166,7 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
                 "cached": False,
                 "model_used": meta.get("model") or _state.get("model"),
                 "degraded": degraded,
+                "finalized": bool(meta.get("finalized")),
             }
         )
     except UpstreamError as exc:
@@ -1092,6 +1203,7 @@ def _cached_sse_stream(cached: dict, t0: float):
                 "cached": True,
                 "model_used": cached.get("model"),
                 "degraded": False,
+                "finalized": False,
             }
         )
     except Exception:  # noqa: BLE001
@@ -1204,6 +1316,7 @@ async def api_ask(request: Request) -> dict:
             "backend": _state.get("backend"),
             "model_used": cached.get("model"),
             "cached": True,
+            "finalized": False,
         }
     await run_in_threadpool(_require_ready)
 
@@ -1238,6 +1351,7 @@ async def api_ask(request: Request) -> dict:
         "backend": _state.get("backend"),
         "model_used": model_used,
         "cached": False,
+        "finalized": bool(meta.get("finalized")),
     }
 
 

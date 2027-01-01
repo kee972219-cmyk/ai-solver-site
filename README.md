@@ -17,7 +17,7 @@ export UPSTREAM_TEMPERATURE=1.0
 export UPSTREAM_EXTRA_BODY='{"thinking":{"type":"enabled"}}'
 export UPSTREAM_RETRIES=2
 export UPSTREAM_RETRY_BACKOFF=1.5
-export UPSTREAM_FALLBACK_MODELS=glm-4-flash-250414
+export UPSTREAM_FALLBACK_MODELS=glm-4.5-flash,glm-4-flash-250414
 python -m app.public_site     # 打开 http://127.0.0.1:8787
 ```
 
@@ -42,7 +42,7 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `UPSTREAM_EXTRA_BODY` | `{"thinking":{"type":"enabled"}}` |
 | `UPSTREAM_RETRIES` | `2`（上限 429/5xx/超时且尚未输出正文时重试，共 3 次） |
 | `UPSTREAM_RETRY_BACKOFF` | `1.5`（第 n 次重试等 n×1.5 秒） |
-| `UPSTREAM_FALLBACK_MODELS` | `glm-4-flash-250414`（主模型限流/额度用尽时降级；后备用老参数：提示词表 max_tokens、温度 0、不带思考开关） |
+| `UPSTREAM_FALLBACK_MODELS` | `glm-4.5-flash,glm-4-flash-250414`（主模型限流/额度用尽时按顺序降级：先同代免费模型 `glm-4.5-flash`（128K/96K），仍失败再老模型 `glm-4-flash-250414`；后备用老参数：提示词表 max_tokens、温度 0、不带思考开关） |
 | `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
 
 4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。

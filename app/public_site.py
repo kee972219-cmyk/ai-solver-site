@@ -58,7 +58,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -102,6 +102,7 @@ SSE_HEARTBEAT = float(os.environ.get("SITE_SSE_HEARTBEAT", "5") or "5")
 #   UPSTREAM_RETRIES         同一模型在「尚未输出正文」时遇到可重试错误的重试次数，默认 2（即最多 3 次）
 #   UPSTREAM_RETRY_BACKOFF   第 n 次重试前等待 n * 该秒数（默认 1.5，上限 8 秒）
 #   UPSTREAM_FALLBACK_MODELS 逗号分隔的后备模型；主模型限流/额度用尽时按顺序降级（同一 Key 与 Base）
+#                            建议 glm-4.5-flash,glm-4-flash-250414（先同代免费模型，再老模型兜底）
 UPSTREAM_RETRIES = max(0, int(os.environ.get("UPSTREAM_RETRIES", "2") or "0"))
 UPSTREAM_RETRY_BACKOFF = max(0.0, float(os.environ.get("UPSTREAM_RETRY_BACKOFF", "1.5") or "0"))
 UPSTREAM_FALLBACK_MODELS = os.environ.get("UPSTREAM_FALLBACK_MODELS", "").strip()

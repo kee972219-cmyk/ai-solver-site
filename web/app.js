@@ -5,6 +5,7 @@
   const $ = (id) => document.getElementById(id);
 
   const els = {
+    app: $('app'),
     chat: $('chat'),
     welcome: $('welcome'),
     form: $('form'),
@@ -187,7 +188,7 @@
     const row = document.createElement('div');
     row.className = 'msg assistant streaming';
     row.innerHTML = [
-      '<div class="avatar" aria-hidden="true">∑</div>',
+      '<div class="avatar" aria-hidden="true"><img src="/assets/logo-mark.png" alt="" width="28" height="28"></div>',
       '<div class="msg-main">',
       '  <div class="bubble">',
       '    <div class="typing" role="status">',
@@ -377,7 +378,7 @@
 
     hideNotice();
     if (!options.fromRetry) {
-      els.welcome.hidden = true;
+      els.app.classList.remove('is-home');
       els.input.value = '';
       autoGrow();
       updateCounter();
@@ -477,7 +478,7 @@
     const el = els.input;
     el.style.height = 'auto';
     const next = Math.min(el.scrollHeight, 200);
-    el.style.height = `${Math.max(next, 44)}px`;
+    el.style.height = `${Math.max(next, 34)}px`;
   }
 
   function updateCounter() {
@@ -572,7 +573,7 @@
     setBusy(false);
     hideNotice();
     els.chat.querySelectorAll('.msg').forEach((node) => node.remove());
-    els.welcome.hidden = false;
+    els.app.classList.add('is-home');
     els.input.value = '';
     autoGrow();
     updateCounter();
@@ -632,4 +633,7 @@
   updateCounter();
   refreshStatus();
   refreshStats();
+  if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
+    els.input.focus({ preventScroll: true }); // 桌面端像 Google 首页一样直接可输入
+  }
 })();

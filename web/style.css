@@ -145,8 +145,20 @@ button {
 .brand {
   display: inline-flex;
   align-items: center;
+  gap: 10px;
   border-radius: 10px;
   text-decoration: none;
+}
+
+.brand-name {
+  font-family: var(--font);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.1em;
+  color: var(--brand);
+  white-space: nowrap;
+  transform: translateY(1px); /* 视觉上与图标垂直居中（中文字面重心偏下） */
 }
 
 .logo {
@@ -158,6 +170,10 @@ button {
 
 .brand:hover .logo {
   opacity: 0.86;
+}
+
+.brand:hover .brand-name {
+  color: var(--brand-strong);
 }
 
 .top-actions {
@@ -780,6 +796,11 @@ a:focus-visible {
 
   .topbar {
     padding: 12px 10px;
+  }
+
+  .brand-name {
+    font-size: 15px;
+    letter-spacing: 0.06em;
   }
 
   .status {

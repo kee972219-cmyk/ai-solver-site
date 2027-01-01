@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -63,7 +64,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -148,6 +149,12 @@ STATS_BRANCH = "stats"
 # 降级（后备模型给出）的回答不写入缓存，避免较弱模型的答案长期停留。
 SITE_CACHE_SIZE = max(0, int(os.environ.get("SITE_CACHE_SIZE", "256") or "256"))
 SITE_CACHE_TTL = max(0.0, float(os.environ.get("SITE_CACHE_TTL", "86400") or "86400"))
+
+# ---------------- 内部评测免计数 ----------------
+# 请求头 X-Solver-Eval 等于 SITE_EVAL_TOKEN 时视为站长自测/评测请求：正常答题，
+# 但不计入全网解题次数、不计缓存命中、不写入答案缓存，避免评测抬高对外展示的计数。
+# 不设 SITE_EVAL_TOKEN 则此通道关闭（任何人带该头都按普通访客处理）。
+EVAL_TOKEN = os.environ.get("SITE_EVAL_TOKEN", "").strip()
 
 # ---------------- 运行状态 ----------------
 _state: dict = {
@@ -1121,11 +1128,21 @@ def _cache_info() -> dict:
     }
 
 
+def _is_eval_request(request: Request) -> bool:
+    """站长自测/评测请求（带正确 X-Solver-Eval 头）：正常答题但不计数、不写缓存。"""
+    if not EVAL_TOKEN:
+        return False
+    token = (request.headers.get("x-solver-eval") or "").strip()
+    return bool(token) and hmac.compare_digest(token, EVAL_TOKEN)
+
+
 def _sse(obj: dict) -> bytes:
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
-def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot: _Slot):
+def _sse_stream(
+    question: str, level: int, history: list[dict], t0: float, slot: _Slot, record: bool = True
+):
     meta: dict = {}
     parts: list[str] = []
     try:
@@ -1166,12 +1183,13 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
                 yield _sse({"type": "delta", "text": delta})
         answer = "".join(parts).strip()
         degraded = bool(meta.get("fallback"))
-        if answer and not degraded:
+        if answer and not degraded and record:
             _cache_put(question, level, history, answer, meta.get("model") or _state.get("model"))
-        try:
-            _record_solve()
-        except Exception:  # noqa: BLE001
-            logger.exception("[stats] 记录解题次数失败")
+        if record:
+            try:
+                _record_solve()
+            except Exception:  # noqa: BLE001
+                logger.exception("[stats] 记录解题次数失败")
         yield _sse(
             {
                 "type": "done",
@@ -1198,17 +1216,18 @@ def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot:
         slot.release()
 
 
-def _cached_sse_stream(cached: dict, t0: float):
+def _cached_sse_stream(cached: dict, t0: float, record: bool = True):
     """缓存命中的流式回复：直接回放缓存答案（不占并发槽、不调上游）。"""
     try:
         yield _sse({"type": "meta", "backend": _state.get("backend") or "local", "cached": True})
         text = cached.get("answer") or ""
         for i in range(0, len(text), 160):
             yield _sse({"type": "delta", "text": text[i : i + 160]})
-        try:
-            _record_solve()
-        except Exception:  # noqa: BLE001
-            logger.exception("[stats] 记录解题次数失败")
+        if record:
+            try:
+                _record_solve()
+            except Exception:  # noqa: BLE001
+                logger.exception("[stats] 记录解题次数失败")
         yield _sse(
             {
                 "type": "done",
@@ -1298,6 +1317,7 @@ async def api_status() -> dict:
         else None,
         "solve_total": _stats["solve_total"],
         "cache": _cache_info(),
+        "eval_bypass": bool(EVAL_TOKEN),
         "version": APP_VERSION,
     }
     if DEBUG and _state.get("error_detail"):
@@ -1316,13 +1336,15 @@ async def api_ask(request: Request) -> dict:
     _check_rate(request)
     data = await _read_json(request)
     question, level, history = _parse_ask(data)
+    internal = _is_eval_request(request)
     cached = _cache_get(question, level, history)
     if cached is not None:
-        _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
-        try:
-            await run_in_threadpool(_record_solve)
-        except Exception:  # noqa: BLE001
-            logger.exception("[stats] 记录解题次数失败")
+        if not internal:
+            _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
+            try:
+                await run_in_threadpool(_record_solve)
+            except Exception:  # noqa: BLE001
+                logger.exception("[stats] 记录解题次数失败")
         return {
             "answer": cached["answer"],
             "elapsed_ms": 0,
@@ -1352,12 +1374,13 @@ async def api_ask(request: Request) -> dict:
         slot.release()
     model_used = meta.get("model") or _state.get("model")
     if answer:
-        if not meta.get("fallback"):
+        if not meta.get("fallback") and not internal:
             _cache_put(question, level, history, answer, model_used)
-        try:
-            await run_in_threadpool(_record_solve)
-        except Exception:  # noqa: BLE001
-            logger.exception("[stats] 记录解题次数失败")
+        if not internal:
+            try:
+                await run_in_threadpool(_record_solve)
+            except Exception:  # noqa: BLE001
+                logger.exception("[stats] 记录解题次数失败")
     return {
         "answer": answer or "（模型没有给出回答，请换个问法试试）",
         "elapsed_ms": int((time.time() - t0) * 1000),
@@ -1373,12 +1396,14 @@ async def api_ask_stream(request: Request):
     _check_rate(request)
     data = await _read_json(request)
     question, level, history = _parse_ask(data)
+    internal = _is_eval_request(request)
     cached = _cache_get(question, level, history)
     if cached is not None:
-        _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
+        if not internal:
+            _state["cache_hits"] = int(_state.get("cache_hits") or 0) + 1
         t0 = time.time()
         return StreamingResponse(
-            _cached_sse_stream(cached, t0),
+            _cached_sse_stream(cached, t0, record=not internal),
             media_type="text/event-stream; charset=utf-8",
             headers={
                 "Cache-Control": "no-cache",
@@ -1398,7 +1423,7 @@ async def api_ask_stream(request: Request):
     slot = _Slot()
     t0 = time.time()
     return StreamingResponse(
-        _sse_stream(question, level, history, t0, slot),
+        _sse_stream(question, level, history, t0, slot, record=not internal),
         media_type="text/event-stream; charset=utf-8",
         headers={
             "Cache-Control": "no-cache",

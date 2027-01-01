@@ -24,6 +24,8 @@ export UPSTREAM_FALLBACK_MODELS=glm-4.5-flash,glm-4-flash-250414
 # 可选：相同题目答案缓存（默认开启 256 条 / 24 小时；命中不再调上游）
 # export SITE_CACHE_SIZE=256
 # export SITE_CACHE_TTL=86400
+# 可选：内部评测令牌（请求头 X-Solver-Eval 匹配时不计全网解题次数、不写缓存）
+# export SITE_EVAL_TOKEN=随机串
 python -m app.public_site     # 打开 http://127.0.0.1:8787
 ```
 
@@ -54,6 +56,7 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `SITE_CACHE_SIZE` | `256`（可选：相同题目答案缓存条数上限，0 关闭；只缓存首轮、无追问、非降级的回答） |
 | `SITE_CACHE_TTL` | `86400`（可选：缓存有效期秒，默认 24 小时） |
 | `SITE_FINALIZE_ANSWER` | `1`（可选：首轮回答被截断或缺少「答案：」行时，用同一模型补一次收尾结论；`0` 关闭） |
+| `SITE_EVAL_TOKEN` | （可选）内部评测令牌：请求头 `X-Solver-Eval` 与之相同的请求正常答题但不计全网解题次数、不写缓存；不设则关闭 |
 | `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
 
 4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。
@@ -65,6 +68,8 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
   计数存到仓库 `stats` 分支，重启/重新部署自动恢复；未配置则只存内存（重启归零）；
 - 相同题目（同档位、无追问）重复提问会命中答案缓存（默认 256 条 / 24 小时），秒回且不消耗上游额度；
   `/api/ask` 与 SSE `done` 事件会标注 `model_used` / `degraded`（是否降级）/ `cached`（是否缓存命中）；
+- 站长自测/评测可在请求头带 `X-Solver-Eval: <SITE_EVAL_TOKEN>`：照常答题但不计全网解题次数、不写缓存；
+  首页顶栏 logo 右侧为站名「题破计划」；
 - 监听端口取平台注入的 `PORT`，未注入时默认 8787；
 - 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中；
 - 思考型模型会先推理再输出正文，页面会显示「思考中 · Xs」计时；服务端每 5 秒发 SSE 心跳保活；

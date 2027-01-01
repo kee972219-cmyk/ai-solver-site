@@ -63,7 +63,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -102,6 +102,9 @@ UPSTREAM_EXTRA_BODY = os.environ.get("UPSTREAM_EXTRA_BODY", "").strip()
 #   UPSTREAM_TEMPERATURE 覆盖温度；不设时沿用 0（GLM-5.x 官方推荐 1.0）
 #   SITE_SSE_HEARTBEAT   思考期间 SSE 注释心跳间隔秒数，避免长时间无输出被中间代理断开
 UPSTREAM_MAX_TOKENS = os.environ.get("UPSTREAM_MAX_TOKENS", "1024,2048,16384").strip()
+# 上限保护：智谱任一免费模型的输出上限最大 16K（glm-4-flash-250414 为 16K），超限值上游直接 400（code 1210）。
+# 环境变量填错（如 163842）时截断到此值，避免主模型与后备模型全部失败。
+MAX_TOKENS_CAP = 16384
 UPSTREAM_TEMPERATURE = os.environ.get("UPSTREAM_TEMPERATURE", "").strip()
 SSE_HEARTBEAT = float(os.environ.get("SITE_SSE_HEARTBEAT", "5") or "5")
 # 上游限流/过载时的韧性（免费模型高峰期经常 429/1302/1305）：
@@ -542,19 +545,29 @@ def _map_http_error(status: int, upstream_code: str = "") -> UpstreamError:
 
 
 def _parse_max_tokens(raw: str, level: int, label: str) -> int:
-    """max_tokens 覆盖值：单值（所有档位同值）或逗号分隔三档（L1,L2,L3）；非法回退提示词表。"""
+    """max_tokens 覆盖值：单值（所有档位同值）或逗号分隔三档（L1,L2,L3）；非法回退提示词表。
+
+    超过 MAX_TOKENS_CAP 视为填错（如多打一位）并截断：上游对超限值直接 400（code 1210），
+    会让主模型与沿用该值的后备模型全部失败。
+    """
     default = LEVEL_MAX_TOKENS.get(level, LEVEL_MAX_TOKENS[3])
     if not raw:
         return default
     parts = [x.strip() for x in raw.split(",") if x.strip()]
     try:
         if len(parts) == 1:
-            return max(1, int(parts[0]))
-        idx = min(max(level, 1), len(parts)) - 1
-        return max(1, int(parts[idx]))
+            value = int(parts[0])
+        else:
+            idx = min(max(level, 1), len(parts)) - 1
+            value = int(parts[idx])
     except ValueError:
         logger.warning("[site] %s 格式非法，已回退提示词默认值", label)
         return default
+    value = max(1, value)
+    if value > MAX_TOKENS_CAP:
+        logger.warning("[site] %s=%d 超过上限 %d，已按 %d 处理", label, value, MAX_TOKENS_CAP, MAX_TOKENS_CAP)
+        value = MAX_TOKENS_CAP
+    return value
 
 
 def _parse_temperature(raw: str, label: str) -> float:

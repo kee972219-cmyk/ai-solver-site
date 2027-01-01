@@ -1,0 +1,23 @@
+# Render Blueprint：New -> Blueprint -> 选择本仓库即可按此配置创建免费 Web 服务
+# UPSTREAM_API_KEY 用 sync: false：不写入仓库，创建时在 Render 控制台填写
+services:
+  - type: web
+    name: ai-solver-site
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: SITE_MODE
+        value: api
+      - key: SITE_HOST
+        value: 0.0.0.0
+      - key: SITE_TRUST_PROXY
+        value: "1"
+      - key: UPSTREAM_API_BASE
+        value: https://open.bigmodel.cn/api/paas/v4
+      - key: UPSTREAM_MODEL
+        value: glm-4-flash-250414
+      - key: UPSTREAM_API_KEY
+        sync: false

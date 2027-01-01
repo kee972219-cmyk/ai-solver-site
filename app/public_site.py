@@ -1,0 +1,729 @@
+"""公网问答站后端（FastAPI + SSE 流式 + 静态前端）。
+
+启动：
+    .venv\\Scripts\\python.exe -m app.public_site
+    浏览器打开 http://127.0.0.1:8787
+
+接口：
+    GET  /healthz          存活探针（{"ok": true}）
+    GET  /api/status       模型/队列状态与前端限制
+    POST /api/ask          同步返回 {"answer", "elapsed_ms", "backend"}
+    POST /api/ask/stream   SSE：meta / delta / done / error
+    静态资源              web/ 目录（index.html / style.css / app.js）
+
+推理模式（SITE_MODE）：
+    local（默认）  本机 llama.cpp Q4_K_M（失败自动回退 transformers 4bit）
+    api            OpenAI 兼容的云端 /chat/completions（适合无 GPU 的云主机）
+
+安全与密钥保护：
+    - llama-server 只监听 127.0.0.1，浏览器永远接触不到模型端口；
+    - SITE_MODE=api 时密钥只从服务端环境变量 UPSTREAM_API_KEY 读取，
+      不写进前端、不回显到错误信息、不落日志；
+    - 按 IP 滑动窗口限流 + 单题字数上限 + 历史轮数上限 + 全局单并发排队；
+    - 默认不记录题目正文；错误信息只回显中文提示，细节仅写服务端日志；
+    - 统一安全响应头（CSP 仅允许同源脚本，禁止被 iframe 嵌入）。
+
+说明：本模块故意不在顶层导入 app.solver（它会加载 torch），
+这样 SITE_MODE=api 时可在只装了 fastapi + uvicorn 的轻量云主机运行。
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from fastapi import FastAPI, Request  # noqa: E402
+from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+from starlette.background import BackgroundTask  # noqa: E402
+from starlette.concurrency import run_in_threadpool  # noqa: E402
+from starlette.datastructures import MutableHeaders  # noqa: E402
+
+from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
+
+logger = logging.getLogger("ai_solver_site")
+
+APP_VERSION = "1.0.0"
+WEB_DIR = ROOT / "web"
+
+# ---------------- 配置（全部可用环境变量覆盖） ----------------
+HOST = os.environ.get("SITE_HOST", "127.0.0.1")
+# SITE_PORT 优先；兼容 Render / Fly / Railway 等平台注入的 PORT
+PORT = int(os.environ.get("SITE_PORT") or os.environ.get("PORT") or "8787")
+MODE = os.environ.get("SITE_MODE", "local").strip().lower()  # local | api
+AUTOLOAD = os.environ.get("SITE_AUTOLOAD", "1") not in ("0", "false", "False")
+DEBUG = os.environ.get("SITE_DEBUG", "0") == "1"
+
+MAX_QUESTION_CHARS = int(os.environ.get("SITE_MAX_QUESTION_CHARS", "1500"))
+MAX_HISTORY_ROUNDS = int(os.environ.get("SITE_MAX_HISTORY_ROUNDS", "3"))
+MAX_HISTORY_CHARS = int(os.environ.get("SITE_MAX_HISTORY_CHARS", "6000"))
+MAX_BODY_BYTES = int(os.environ.get("SITE_MAX_BODY_BYTES", str(64 * 1024)))
+DEFAULT_LEVEL = int(os.environ.get("SITE_DEFAULT_LEVEL", "3"))
+
+RATE_LIMIT = int(os.environ.get("SITE_RATE_LIMIT", "12"))
+RATE_WINDOW = float(os.environ.get("SITE_RATE_WINDOW", "60"))
+QUEUE_WAIT = float(os.environ.get("SITE_QUEUE_WAIT", "25"))
+# auto：仅当直连方是本机/内网（cloudflared、nginx、docker 代理）时才信任代理头
+TRUST_PROXY = os.environ.get("SITE_TRUST_PROXY", "auto").strip().lower()
+ENABLE_DOCS = os.environ.get("SITE_ENABLE_DOCS", "0") == "1"
+
+# 云端 API 模式（SITE_MODE=api）
+UPSTREAM_API_BASE = os.environ.get("UPSTREAM_API_BASE", "").strip().rstrip("/")
+UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
+UPSTREAM_MODEL = os.environ.get("UPSTREAM_MODEL", "").strip()
+UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "60"))
+# 可选：追加到 /chat/completions 请求体的 JSON 对象字符串，例如 {"enable_thinking": false}
+# 用于各家模型的开关参数（Qwen 混合思考模型需关闭思考，否则只产出 reasoning_content 导致前端空白）
+UPSTREAM_EXTRA_BODY = os.environ.get("UPSTREAM_EXTRA_BODY", "").strip()
+
+# ---------------- 运行状态 ----------------
+_state: dict = {
+    "ready": False,
+    "loading": False,
+    "error": None,
+    "error_detail": None,
+    "backend": None,
+    "model": None,
+    "solver": None,
+}
+_load_lock = threading.Lock()
+_loader_lock = threading.Lock()
+_loader_thread: threading.Thread | None = None
+_infer_lock = threading.Lock()  # GPU 单并发：同一时刻只生成一段回答
+_waiting = 0
+_waiting_lock = threading.Lock()
+
+
+class ApiError(Exception):
+    """带 HTTP 状态码与中文提示的业务错误。"""
+
+    def __init__(self, status_code: int, code: str, message: str, headers: dict | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.headers = headers or {}
+
+
+class UpstreamError(RuntimeError):
+    """云端接口失败：带面向用户的中文提示与建议 HTTP 状态码（细节只进日志）。"""
+
+    def __init__(self, code: str, message: str, status_code: int = 502, headers: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
+# ---------------- 限流 ----------------
+class RateLimiter:
+    """按 key（通常是客户端 IP）的滑动窗口限流器，内存实现，单进程有效。"""
+
+    def __init__(self, limit: int, window: float):
+        self.limit = max(1, int(limit))
+        self.window = max(1.0, float(window))
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        with self._lock:
+            q = self._hits.get(key)
+            if q is None:
+                q = self._hits[key] = deque()
+            cutoff = now - self.window
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= self.limit:
+                retry_after = max(1, int(self.window - (now - q[0])) + 1)
+                return False, retry_after
+            q.append(now)
+            if len(self._hits) > 4096:
+                self._prune(now)
+            return True, 0
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window
+        for key in [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]:
+            del self._hits[key]
+
+
+_limiter = RateLimiter(RATE_LIMIT, RATE_WINDOW)
+
+
+def _is_internal_peer(peer: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
+
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    trust = TRUST_PROXY == "1" or (TRUST_PROXY == "auto" and _is_internal_peer(peer))
+    if trust:
+        cf = request.headers.get("cf-connecting-ip")
+        if cf and cf.strip():
+            return cf.strip()
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+        real = request.headers.get("x-real-ip")
+        if real and real.strip():
+            return real.strip()
+    return peer
+
+
+def _check_rate(request: Request) -> None:
+    allowed, retry_after = _limiter.allow(_client_ip(request))
+    if not allowed:
+        raise ApiError(
+            429,
+            "rate_limited",
+            f"提问有点频繁，请 {retry_after} 秒后再试。",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+# ---------------- 模型装载 ----------------
+def _load_model() -> None:
+    with _load_lock:
+        if _state["ready"] or _state["loading"]:
+            return
+        _state["loading"] = True
+        _state["error"] = None
+        _state["error_detail"] = None
+        try:
+            if MODE == "api":
+                missing = [
+                    name
+                    for name, value in (
+                        ("UPSTREAM_API_BASE", UPSTREAM_API_BASE),
+                        ("UPSTREAM_API_KEY", UPSTREAM_API_KEY),
+                        ("UPSTREAM_MODEL", UPSTREAM_MODEL),
+                    )
+                    if not value
+                ]
+                if missing:
+                    raise RuntimeError("缺少环境变量：" + ", ".join(missing))
+                _state.update(ready=True, backend="api", model=UPSTREAM_MODEL)
+                logger.info("[site] API 模式就绪 model=%s base=%s", UPSTREAM_MODEL, UPSTREAM_API_BASE)
+            else:
+                from app.solver import ADAPTER, BASE_MODEL, Solver
+
+                solver = Solver()
+                backend = getattr(solver, "backend", "transformers")
+                model_name = Path(BASE_MODEL).name
+                if ADAPTER:
+                    model_name += "+" + Path(ADAPTER).name
+                _state.update(
+                    solver=solver, backend=backend, model=model_name, ready=True
+                )
+                logger.info("[site] 本地模型就绪 backend=%s model=%s", backend, model_name)
+        except Exception as exc:  # 细节写日志，前端只看到友好提示
+            logger.exception("[site] 模型加载失败")
+            _state["error"] = "AI 模型加载失败，请稍后刷新重试。"
+            _state["error_detail"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            _state["loading"] = False
+
+
+def _start_loader() -> None:
+    """幂等地在后台线程装载模型。"""
+    global _loader_thread
+    if not AUTOLOAD or _state["ready"]:
+        return
+    with _loader_lock:
+        if _state["loading"] or _state["error"]:
+            return
+        if _loader_thread is not None and _loader_thread.is_alive():
+            return
+        _loader_thread = threading.Thread(target=_load_model, daemon=True, name="model-loader")
+        _loader_thread.start()
+
+
+def _require_ready() -> None:
+    if _state["ready"]:
+        return
+    if _state["loading"]:
+        raise ApiError(
+            503,
+            "model_loading",
+            "AI 模型正在加载，请稍等几秒再试。",
+            headers={"Retry-After": "5"},
+        )
+    if _state["error"]:
+        raise ApiError(503, "model_unavailable", "AI 模型暂时不可用，请稍后再试。")
+    _start_loader()
+    raise ApiError(
+        503,
+        "model_loading",
+        "AI 模型正在启动，请稍等几秒再试。",
+        headers={"Retry-After": "5"},
+    )
+
+
+# ---------------- 并发排队 ----------------
+def _acquire_slot(timeout: float) -> bool:
+    global _waiting
+    with _waiting_lock:
+        _waiting += 1
+    try:
+        return _infer_lock.acquire(timeout=timeout)
+    finally:
+        with _waiting_lock:
+            _waiting -= 1
+
+
+class _Slot:
+    """保证同一请求只释放一次推理锁（生成器收尾与后台任务都会调用 release）。"""
+
+    def __init__(self) -> None:
+        self._released = False
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            try:
+                _infer_lock.release()
+            except RuntimeError:
+                pass
+
+
+# ---------------- 请求解析 ----------------
+async def _read_json(request: Request) -> dict:
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > MAX_BODY_BYTES:
+                raise ApiError(413, "payload_too_large", "题目内容过长，请精简后再试。")
+        except ValueError:
+            pass
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        raise ApiError(413, "payload_too_large", "题目内容过长，请精简后再试。")
+    if not raw:
+        raise ApiError(400, "empty_body", "请求内容为空。")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(400, "invalid_json", "请求格式错误，请刷新页面后重试。")
+    if not isinstance(data, dict):
+        raise ApiError(400, "invalid_json", "请求格式错误，请刷新页面后重试。")
+    return data
+
+
+def _normalize_history(raw: object, max_rounds: int) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            out.append({"role": role, "content": content.strip()[:MAX_HISTORY_CHARS]})
+    out = out[-max_rounds * 2:]
+    while out and out[0]["role"] != "user":  # 历史必须从用户发言开始
+        out.pop(0)
+    return out
+
+
+def _parse_ask(data: dict) -> tuple[str, int, list[dict]]:
+    raw_q = data.get("question")
+    if not isinstance(raw_q, str) or not raw_q.strip():
+        raise ApiError(400, "empty_question", "请先输入题目。")
+    question = raw_q.strip()
+    if len(question) > MAX_QUESTION_CHARS:
+        raise ApiError(
+            400,
+            "question_too_long",
+            f"题目太长了（{len(question)} 字），请控制在 {MAX_QUESTION_CHARS} 字以内。",
+        )
+    try:
+        level = int(data.get("level", DEFAULT_LEVEL))
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_level", "回答详细程度参数错误。")
+    if level not in (1, 2, 3):
+        raise ApiError(400, "invalid_level", "回答详细程度只能是 1、2 或 3。")
+    history = _normalize_history(data.get("history"), MAX_HISTORY_ROUNDS)
+    return question, level, history
+
+
+# ---------------- 推理：本地 llama.cpp ----------------
+def _local_deltas(question: str, level: int, history: list[dict]):
+    solver = _state["solver"]
+    gen = solver.answer_stream(question, level=level, history=history)
+    try:
+        for piece in gen:
+            if piece:
+                yield piece
+    finally:
+        gen.close()
+
+
+# ---------------- 推理：云端 OpenAI 兼容接口 ----------------
+def _upstream_extra_body() -> dict:
+    """解析 UPSTREAM_EXTRA_BODY（JSON 对象）；非法或越权字段直接丢弃。"""
+    raw = UPSTREAM_EXTRA_BODY
+    if not raw:
+        return {}
+    try:
+        extra = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("[site] UPSTREAM_EXTRA_BODY 不是合法 JSON，已忽略")
+        return {}
+    if not isinstance(extra, dict):
+        logger.warning("[site] UPSTREAM_EXTRA_BODY 必须是 JSON 对象，已忽略")
+        return {}
+    locked = {"model", "messages", "stream", "temperature", "max_tokens"}
+    return {k: v for k, v in extra.items() if k not in locked}
+
+
+def _scrub(text: str) -> str:
+    """日志脱敏：万一上游回显请求头，也不让密钥落盘。"""
+    key = UPSTREAM_API_KEY
+    if key:
+        text = text.replace(key, "***")
+    return text
+
+
+def _map_http_error(status: int) -> UpstreamError:
+    if status in (401, 403):
+        return UpstreamError(
+            "upstream_auth", "AI 服务配置异常（密钥无效或无权限），请联系站点管理员。", 503
+        )
+    if status == 404:
+        return UpstreamError(
+            "upstream_config", "AI 服务配置异常（模型或接口地址不可用），请联系站点管理员。", 503
+        )
+    if status == 429:
+        return UpstreamError(
+            "upstream_rate_limited", "AI 服务当前繁忙（上游限流），请稍后再试。", 429, {"Retry-After": "3"}
+        )
+    if status == 408:
+        return UpstreamError(
+            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+        )
+    if 400 <= status < 500:
+        return UpstreamError("upstream_rejected", "AI 服务没有接受这次请求，请换个问法或稍后重试。", 502)
+    return UpstreamError(
+        "upstream_unavailable", "AI 服务暂时不可用，请稍后再试。", 503, {"Retry-After": "3"}
+    )
+
+
+def _api_deltas(question: str, level: int, history: list[dict]):
+    messages = build_messages(question, level, history)
+    payload = {
+        "model": UPSTREAM_MODEL,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": LEVEL_MAX_TOKENS.get(level, LEVEL_MAX_TOKENS[3]),
+        "stream": True,
+    }
+    payload.update(_upstream_extra_body())
+    req = urllib.request.Request(
+        UPSTREAM_API_BASE + "/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {UPSTREAM_API_KEY}",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    produced = False
+    try:
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if not body or body == "[DONE]":
+                    continue
+                try:
+                    obj = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                piece = (choices[0].get("delta") or {}).get("content") or ""
+                if piece:
+                    produced = True
+                    yield piece
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except Exception:
+            pass
+        logger.error("[site] 上游 API 返回 HTTP %s: %s", exc.code, _scrub(detail))
+        raise _map_http_error(exc.code) from None
+    except UpstreamError:
+        raise
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            logger.error("[site] 上游 API 超时")
+            raise UpstreamError(
+                "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+            ) from None
+        logger.error("[site] 上游 API 连接失败: %s", type(reason).__name__)
+        raise UpstreamError("upstream_unreachable", "暂时连不上 AI 服务，请稍后再试。", 502) from None
+    except (TimeoutError, socket.timeout):
+        logger.error("[site] 上游 API 读取超时")
+        raise UpstreamError(
+            "upstream_timeout", "AI 服务响应超时，请稍后再试。", 504, {"Retry-After": "2"}
+        ) from None
+    except Exception as exc:
+        logger.error("[site] 上游 API 调用失败: %s", type(exc).__name__)
+        raise UpstreamError("upstream_error", "AI 服务调用失败，请稍后再试。", 502) from None
+    if not produced:
+        yield "（模型没有给出回答，请换个问法试试）"
+
+
+def _deltas(question: str, level: int, history: list[dict]):
+    if MODE == "api":
+        yield from _api_deltas(question, level, history)
+    else:
+        yield from _local_deltas(question, level, history)
+
+
+def _collect(question: str, level: int, history: list[dict]) -> str:
+    gen = _deltas(question, level, history)
+    try:
+        return "".join(piece for piece in gen if piece).strip()
+    finally:
+        gen.close()
+
+
+def _sse(obj: dict) -> bytes:
+    return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot: _Slot):
+    try:
+        yield _sse({"type": "meta", "backend": _state.get("backend") or "local"})
+        for delta in _deltas(question, level, history):
+            yield _sse({"type": "delta", "text": delta})
+        yield _sse({"type": "done", "elapsed_ms": int((time.time() - t0) * 1000)})
+    except UpstreamError as exc:
+        logger.error("[site] 生成失败（上游）code=%s", exc.code)
+        yield _sse({"type": "error", "code": exc.code, "message": exc.message})
+    except Exception:
+        logger.exception("[site] 生成失败")
+        yield _sse(
+            {
+                "type": "error",
+                "code": "generation_failed",
+                "message": "AI 回答生成失败，请稍后重试。",
+            }
+        )
+    finally:
+        slot.release()
+
+
+# ---------------- FastAPI 应用 ----------------
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if AUTOLOAD:
+        threading.Thread(target=_load_model, daemon=True, name="model-loader").start()
+    yield
+
+
+app = FastAPI(
+    title="AI 数学解题助手",
+    version=APP_VERSION,
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(ApiError)
+async def _handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(Exception)
+async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("[site] 未处理异常 %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"error": {"code": "internal_error", "message": "服务开小差了，请稍后重试。"}},
+    )
+
+
+@app.get("/healthz")
+async def healthz() -> dict:
+    return {"ok": True}
+
+
+@app.get("/api/status")
+async def api_status() -> dict:
+    payload = {
+        "ready": bool(_state["ready"]),
+        "loading": bool(_state["loading"]),
+        "error": _state["error"],
+        "mode": MODE,
+        "backend": _state.get("backend"),
+        "model": _state.get("model"),
+        "queue": {"busy": _infer_lock.locked(), "waiting": _waiting},
+        "limits": {
+            "max_question_chars": MAX_QUESTION_CHARS,
+            "rate_limit": RATE_LIMIT,
+            "rate_window": int(RATE_WINDOW),
+            "levels": [1, 2, 3],
+            "default_level": DEFAULT_LEVEL,
+            "max_history_rounds": MAX_HISTORY_ROUNDS,
+        },
+        "version": APP_VERSION,
+    }
+    if DEBUG and _state.get("error_detail"):
+        payload["error_detail"] = _state["error_detail"]
+    return payload
+
+
+@app.post("/api/ask")
+async def api_ask(request: Request) -> dict:
+    _check_rate(request)
+    data = await _read_json(request)
+    question, level, history = _parse_ask(data)
+    await run_in_threadpool(_require_ready)
+
+    acquired = await run_in_threadpool(_acquire_slot, QUEUE_WAIT)
+    if not acquired:
+        raise ApiError(
+            429,
+            "busy",
+            "当前提问的人比较多，请稍等几秒再试。",
+            headers={"Retry-After": "3"},
+        )
+    slot = _Slot()
+    t0 = time.time()
+    try:
+        answer = await run_in_threadpool(_collect, question, level, history)
+    except UpstreamError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message, headers=exc.headers) from exc
+    finally:
+        slot.release()
+    return {
+        "answer": answer or "（模型没有给出回答，请换个问法试试）",
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "backend": _state.get("backend"),
+    }
+
+
+@app.post("/api/ask/stream")
+async def api_ask_stream(request: Request):
+    _check_rate(request)
+    data = await _read_json(request)
+    question, level, history = _parse_ask(data)
+    await run_in_threadpool(_require_ready)
+
+    acquired = await run_in_threadpool(_acquire_slot, QUEUE_WAIT)
+    if not acquired:
+        raise ApiError(
+            429,
+            "busy",
+            "当前提问的人比较多，请稍等几秒再试。",
+            headers={"Retry-After": "3"},
+        )
+    slot = _Slot()
+    t0 = time.time()
+    return StreamingResponse(
+        _sse_stream(question, level, history, t0, slot),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+        background=BackgroundTask(slot.release),
+    )
+
+
+# ---------------- 安全响应头 ----------------
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+
+class SecurityHeadersMiddleware:
+    """纯 ASGI 中间件（不缓冲响应体，兼容 SSE 流式）。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Content-Security-Policy", CSP)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "no-referrer")
+                headers.setdefault(
+                    "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+                )
+                if scope.get("path", "").startswith("/api/"):
+                    headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+# 静态前端挂在最后，保证 /api/* 优先匹配
+if WEB_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logger.info("[site] 启动 http://%s:%s（mode=%s）", HOST, PORT, MODE)
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info", access_log=True)
+
+
+if __name__ == "__main__":
+    main()

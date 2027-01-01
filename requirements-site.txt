@@ -1,0 +1,4 @@
+# 公网问答站轻量依赖（SITE_MODE=api 云端接口模式 / 纯静态前端 / 单元测试）
+# 本地 GPU 推理（SITE_MODE=local）还需要完整 requirements.txt 里的 torch/transformers/peft
+fastapi>=0.110
+uvicorn>=0.29

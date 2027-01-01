@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#4f46e5">
+  <title>AI 数学解题助手 · 分步讲解</title>
+  <meta name="description" content="面向中小学数学的 AI 解题助手：输入题目，给出思路、分步解析、复核与答案，支持追问。">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="AI 数学解题助手首页">
+        <span class="logo" aria-hidden="true">∑</span>
+        <span class="brand-text">
+          <strong>AI 数学解题助手</strong>
+          <small>中小学数学 · 分步讲解 · 可追问</small>
+        </span>
+      </a>
+      <div class="status" id="status" data-state="loading" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="statusText">正在连接服务…</span>
+      </div>
+    </header>
+
+    <main class="chat" id="chat" aria-live="polite">
+      <section class="welcome" id="welcome">
+        <div class="welcome-badge">AI 老师在线</div>
+        <h2>把不会的题发给我，<br class="br-mobile">一步步讲清楚</h2>
+        <p class="lead">输入题目文字（可带选项），选择「启发提示 / 关键思路 / 完整解析」。我会给出思路、分步解析、复核与答案，还可以继续追问。</p>
+        <div class="samples" aria-label="示例题目">
+          <button type="button" class="sample" data-sample="小明买了 3 本练习本和 2 支钢笔，共花了 28 元。已知每支钢笔 8 元，求每本练习本多少元？">
+            <span class="sample-tag">小学</span>
+            <span class="sample-text">买 3 本练习本和 2 支钢笔共花 28 元，每支钢笔 8 元，求每本练习本多少元？</span>
+          </button>
+          <button type="button" class="sample" data-sample="解方程：x² - 5x + 6 = 0">
+            <span class="sample-tag">初中</span>
+            <span class="sample-text">解方程：x² - 5x + 6 = 0</span>
+          </button>
+          <button type="button" class="sample" data-sample="已知函数 f(x) = x³ - 3x，求 f(x) 的极大值点和极小值点。">
+            <span class="sample-tag">高中</span>
+            <span class="sample-text">已知函数 f(x) = x³ - 3x，求 f(x) 的极大值点和极小值点。</span>
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="composer-area">
+      <div class="notice" id="notice" role="alert" hidden></div>
+      <form class="composer" id="form" autocomplete="off">
+        <div class="composer-head">
+          <div class="levels" role="radiogroup" aria-label="回答详细程度">
+            <button type="button" class="level" data-level="1" role="radio" aria-checked="false">启发提示</button>
+            <button type="button" class="level" data-level="2" role="radio" aria-checked="false">关键思路</button>
+            <button type="button" class="level is-active" data-level="3" role="radio" aria-checked="true">完整解析</button>
+          </div>
+          <button type="button" class="ghost" id="newChat">新对话</button>
+        </div>
+        <label class="sr-only" for="input">输入题目</label>
+        <textarea id="input" rows="1" maxlength="1500" placeholder="输入数学题，例如：已知函数 f(x)=x³-3x，求 f(x) 的极值点…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-foot">
+          <span class="counter" id="counter">0 / 1500</span>
+          <div class="actions">
+            <button type="button" class="stop" id="stopBtn" hidden>停止生成</button>
+            <button type="submit" class="send" id="sendBtn"><span class="send-label">发送</span></button>
+          </div>
+        </div>
+      </form>
+      <p class="disclaimer">回答由 AI 生成，仅作学习参考；请结合课本与老师讲解核对。</p>
+    </footer>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

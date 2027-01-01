@@ -18,6 +18,14 @@ services:
       - key: UPSTREAM_API_BASE
         value: https://open.bigmodel.cn/api/paas/v4
       - key: UPSTREAM_MODEL
-        value: glm-4-flash-250414
+        value: glm-4.7-flash
+      - key: UPSTREAM_TIMEOUT
+        value: "180"
+      - key: UPSTREAM_MAX_TOKENS
+        value: "1024,2048,8192"
+      - key: UPSTREAM_TEMPERATURE
+        value: "1.0"
+      - key: UPSTREAM_EXTRA_BODY
+        value: '{"thinking":{"type":"enabled"}}'
       - key: UPSTREAM_API_KEY
         sync: false

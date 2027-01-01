@@ -32,6 +32,7 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import socket
 import sys
 import threading
@@ -57,7 +58,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -85,10 +86,18 @@ ENABLE_DOCS = os.environ.get("SITE_ENABLE_DOCS", "0") == "1"
 UPSTREAM_API_BASE = os.environ.get("UPSTREAM_API_BASE", "").strip().rstrip("/")
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
 UPSTREAM_MODEL = os.environ.get("UPSTREAM_MODEL", "").strip()
-UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "60"))
+UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "120"))
 # 可选：追加到 /chat/completions 请求体的 JSON 对象字符串，例如 {"enable_thinking": false}
 # 用于各家模型的开关参数（Qwen 混合思考模型需关闭思考，否则只产出 reasoning_content 导致前端空白）
 UPSTREAM_EXTRA_BODY = os.environ.get("UPSTREAM_EXTRA_BODY", "").strip()
+# 思考型模型（GLM-5.x 等）适配：
+#   UPSTREAM_MAX_TOKENS  覆盖各档 max_tokens，支持 "8192" 或三档 "1024,2048,8192"
+#                        （思考 token 也计入 max_tokens，思考模型需要更大的上限）
+#   UPSTREAM_TEMPERATURE 覆盖温度；不设时沿用 0（GLM-5.x 官方推荐 1.0）
+#   SITE_SSE_HEARTBEAT   思考期间 SSE 注释心跳间隔秒数，避免长时间无输出被中间代理断开
+UPSTREAM_MAX_TOKENS = os.environ.get("UPSTREAM_MAX_TOKENS", "").strip()
+UPSTREAM_TEMPERATURE = os.environ.get("UPSTREAM_TEMPERATURE", "").strip()
+SSE_HEARTBEAT = float(os.environ.get("SITE_SSE_HEARTBEAT", "5") or "5")
 
 # ---------------- 运行状态 ----------------
 _state: dict = {
@@ -434,13 +443,43 @@ def _map_http_error(status: int) -> UpstreamError:
     )
 
 
+def _cloud_max_tokens(level: int) -> int:
+    """云端 max_tokens：未设 UPSTREAM_MAX_TOKENS 时沿用提示词表（本地/云端一致）。
+
+    UPSTREAM_MAX_TOKENS 支持单值（所有档位同值）或逗号分隔的三档（L1,L2,L3）。
+    """
+    default = LEVEL_MAX_TOKENS.get(level, LEVEL_MAX_TOKENS[3])
+    raw = UPSTREAM_MAX_TOKENS
+    if not raw:
+        return default
+    parts = [x.strip() for x in raw.split(",") if x.strip()]
+    try:
+        if len(parts) == 1:
+            return max(1, int(parts[0]))
+        idx = min(max(level, 1), len(parts)) - 1
+        return max(1, int(parts[idx]))
+    except ValueError:
+        logger.warning("[site] UPSTREAM_MAX_TOKENS 格式非法，已回退提示词默认值")
+        return default
+
+
+def _cloud_temperature() -> float:
+    if not UPSTREAM_TEMPERATURE:
+        return 0
+    try:
+        return float(UPSTREAM_TEMPERATURE)
+    except ValueError:
+        logger.warning("[site] UPSTREAM_TEMPERATURE 不是数字，已回退 0")
+        return 0
+
+
 def _api_deltas(question: str, level: int, history: list[dict]):
     messages = build_messages(question, level, history)
     payload = {
         "model": UPSTREAM_MODEL,
         "messages": messages,
-        "temperature": 0,
-        "max_tokens": LEVEL_MAX_TOKENS.get(level, LEVEL_MAX_TOKENS[3]),
+        "temperature": _cloud_temperature(),
+        "max_tokens": _cloud_max_tokens(level),
         "stream": True,
     }
     payload.update(_upstream_extra_body())
@@ -528,8 +567,38 @@ def _sse(obj: dict) -> bytes:
 def _sse_stream(question: str, level: int, history: list[dict], t0: float, slot: _Slot):
     try:
         yield _sse({"type": "meta", "backend": _state.get("backend") or "local"})
-        for delta in _deltas(question, level, history):
-            yield _sse({"type": "delta", "text": delta})
+        if MODE == "api":
+            # 云端思考模型可能十几秒不出正文：后台线程跑上游，主线程按心跳保活连接
+            q: "queue.Queue[tuple[str, object]]" = queue.Queue(maxsize=128)
+
+            def _worker() -> None:
+                try:
+                    for delta in _deltas(question, level, history):
+                        q.put(("delta", delta))
+                    q.put(("done", None))
+                except UpstreamError as exc:  # 交给主线程按 SSE error 事件转发
+                    q.put(("upstream_error", exc))
+                except Exception:  # noqa: BLE001
+                    q.put(("failed", None))
+
+            threading.Thread(target=_worker, daemon=True, name="sse-worker").start()
+            while True:
+                try:
+                    kind, value = q.get(timeout=max(0.05, SSE_HEARTBEAT))
+                except queue.Empty:
+                    yield b": ping\n\n"  # SSE 注释行：前端解析器会忽略，仅用于保活
+                    continue
+                if kind == "delta":
+                    yield _sse({"type": "delta", "text": value})
+                elif kind == "done":
+                    break
+                elif kind == "upstream_error":
+                    raise value  # type: ignore[misc]
+                else:
+                    raise RuntimeError("upstream worker failed")
+        else:
+            for delta in _deltas(question, level, history):
+                yield _sse({"type": "delta", "text": delta})
         yield _sse({"type": "done", "elapsed_ms": int((time.time() - t0) * 1000)})
     except UpstreamError as exc:
         logger.error("[site] 生成失败（上游）code=%s", exc.code)
@@ -605,6 +674,11 @@ async def api_status() -> dict:
             "levels": [1, 2, 3],
             "default_level": DEFAULT_LEVEL,
             "max_history_rounds": MAX_HISTORY_ROUNDS,
+        },
+        "generation": {
+            "max_tokens": [_cloud_max_tokens(1), _cloud_max_tokens(2), _cloud_max_tokens(3)],
+            "temperature": _cloud_temperature(),
+            "timeout": int(UPSTREAM_TIMEOUT),
         },
         "version": APP_VERSION,
     }

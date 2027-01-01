@@ -1,6 +1,6 @@
 # AI 数学解题助手 · 云端 API 站点
 
-FastAPI 后端 + 原生静态前端。推理走云端 OpenAI 兼容接口（默认智谱 `glm-4-flash-250414`），
+FastAPI 后端 + 原生静态前端。推理走云端 OpenAI 兼容接口（默认智谱免费思考模型 `glm-4.7-flash`），
 本仓库只含站点代码（无模型权重、无密钥）。
 
 ## 本地运行
@@ -9,8 +9,12 @@ FastAPI 后端 + 原生静态前端。推理走云端 OpenAI 兼容接口（默�
 pip install -r requirements-site.txt
 export SITE_MODE=api
 export UPSTREAM_API_BASE=https://open.bigmodel.cn/api/paas/v4
-export UPSTREAM_MODEL=glm-4-flash-250414
+export UPSTREAM_MODEL=glm-4.7-flash
 export UPSTREAM_API_KEY=你的密钥
+export UPSTREAM_TIMEOUT=180
+export UPSTREAM_MAX_TOKENS=1024,2048,8192
+export UPSTREAM_TEMPERATURE=1.0
+export UPSTREAM_EXTRA_BODY='{"thinking":{"type":"enabled"}}'
 python -m app.public_site     # 打开 http://127.0.0.1:8787
 ```
 
@@ -28,7 +32,11 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `SITE_HOST` | `0.0.0.0` |
 | `SITE_TRUST_PROXY` | `1` |
 | `UPSTREAM_API_BASE` | `https://open.bigmodel.cn/api/paas/v4` |
-| `UPSTREAM_MODEL` | `glm-4-flash-250414` |
+| `UPSTREAM_MODEL` | `glm-4.7-flash`（更强可换 `glm-5.3-flash` / `glm-5.3` / `glm-5.4`，需余额） |
+| `UPSTREAM_TIMEOUT` | `180`（思考模型首个正文可能 10~40 秒才出现） |
+| `UPSTREAM_MAX_TOKENS` | `1024,2048,8192`（思考 token 也计入上限；三档 L1,L2,L3） |
+| `UPSTREAM_TEMPERATURE` | `1.0`（智谱 4.7/5.x 推荐） |
+| `UPSTREAM_EXTRA_BODY` | `{"thinking":{"type":"enabled"}}` |
 | `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
 
 4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。
@@ -37,4 +45,5 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 
 - 免费实例无访问约 15 分钟后休眠，首次访问需要等 30~60 秒冷启动；
 - 监听端口取平台注入的 `PORT`，未注入时默认 8787；
-- 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中。
+- 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中；
+- 思考型模型会先推理再输出正文，页面会显示「思考中 · Xs」计时；服务端每 5 秒发 SSE 心跳保活。

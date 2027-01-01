@@ -214,7 +214,7 @@
       if (!row.classList.contains('streaming')) return;
       const secs = ((performance.now() - t0) / 1000).toFixed(1);
       if (!raw) {
-        metaInfo.textContent = `思考中 · ${secs}s（首次使用需等待模型加载）`;
+        metaInfo.textContent = `思考中 · ${secs}s（老师正在推理，请稍候）`;
       } else {
         metaInfo.textContent = `生成中 · ${secs}s`;
       }

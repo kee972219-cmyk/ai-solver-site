@@ -57,6 +57,10 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 | `SITE_CACHE_TTL` | `86400`（可选：缓存有效期秒，默认 24 小时） |
 | `SITE_FINALIZE_ANSWER` | `1`（可选：首轮回答被截断或缺少「答案：」行时，用同一模型补一次收尾结论；`0` 关闭） |
 | `SITE_EVAL_TOKEN` | （可选）内部评测令牌：请求头 `X-Solver-Eval` 与之相同的请求正常答题但不计全网解题次数、不写缓存；不设则关闭 |
+| `DOWNLOAD_GITHUB_REPO` | `kee972219-cmyk/ai-solver-site`（可选：桌面版安装包所在 Release 的仓库；`/download/windows` 由此流式代理） |
+| `DOWNLOAD_ASSET_NAME` | `TipoPlan-Desktop.exe`（可选：Release 里的安装包文件名） |
+| `DOWNLOAD_TAG` | （可选）指定 Release tag，如 `desktop-v1.0.0`；留空取最新正式版 |
+| `DOWNLOAD_GITHUB_TOKEN` | （可选）只读 GitHub 令牌；留空用 `STATS_GITHUB_TOKEN` 或匿名（匿名有速率限制） |
 | `UPSTREAM_API_KEY` | 你的密钥（只填控制台，不要写进仓库） |
 
 4. 部署完成后访问 `https://<服务名>.onrender.com/healthz` 应返回 `{"ok":true}`。
@@ -69,6 +73,10 @@ python -m app.public_site     # 打开 http://127.0.0.1:8787
 - 相同题目（同档位、无追问）重复提问会命中答案缓存（默认 256 条 / 24 小时），秒回且不消耗上游额度；
   `/api/ask` 与 SSE `done` 事件会标注 `model_used` / `degraded`（是否降级）/ `cached`（是否缓存命中）；
 - 站长自测/评测可在请求头带 `X-Solver-Eval: <SITE_EVAL_TOKEN>`：照常答题但不计全网解题次数、不写缓存；
+- 桌面版客户端下载：页面右上角「下载桌面版」→ `GET /download/windows`，由服务端从 GitHub Release 流式代理安装包
+  （`TipoPlan-Desktop.exe`，约 36 MB，轻量在线客户端，不含模型权重）；桌面版解题走本站 `/api/ask/stream`，
+  以普通访客身份发出，成功解题同样计入全网累计次数；发布/更新安装包用 `scripts/build_desktop_client.py` +
+  `scripts/release_desktop_client.py`；
   首页顶栏 logo 右侧为站名「题破计划」；
 - 监听端口取平台注入的 `PORT`，未注入时默认 8787；
 - 密钥只从服务端环境变量读取，不会出现在页面、接口响应或错误信息中；

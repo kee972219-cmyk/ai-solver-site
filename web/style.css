@@ -201,6 +201,36 @@ button {
   display: none;
 }
 
+.download-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.download-btn:hover {
+  background: var(--brand-strong);
+}
+
+.download-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.download-btn svg {
+  flex: 0 0 auto;
+}
+
 .status {
   display: inline-flex;
   align-items: center;
@@ -849,6 +879,16 @@ a:focus-visible {
 
 @media (max-width: 460px) {
   .counter {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .download-btn {
+    padding: 8px 9px;
+  }
+
+  .download-btn span {
     display: none;
   }
 }

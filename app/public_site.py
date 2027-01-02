@@ -54,7 +54,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from fastapi import FastAPI, Request  # noqa: E402
-from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from starlette.background import BackgroundTask  # noqa: E402
 from starlette.concurrency import run_in_threadpool  # noqa: E402
@@ -64,7 +64,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -155,6 +155,23 @@ SITE_CACHE_TTL = max(0.0, float(os.environ.get("SITE_CACHE_TTL", "86400") or "86
 # 但不计入全网解题次数、不计缓存命中、不写入答案缓存，避免评测抬高对外展示的计数。
 # 不设 SITE_EVAL_TOKEN 则此通道关闭（任何人带该头都按普通访客处理）。
 EVAL_TOKEN = os.environ.get("SITE_EVAL_TOKEN", "").strip()
+
+# ---------------- 桌面版客户端下载 ----------------
+# 页面右上角「下载桌面版」链接到 /download/windows：安装包只存一份在 GitHub Release，
+# 由本站服务端流式代理给浏览器（访客无需能直连 github.com）；查询失败时 302 回退到 Releases 页。
+# 桌面版是轻量在线客户端（不含模型权重），解题走本站 /api/ask/stream，成功同样计入全网累计次数。
+#   DOWNLOAD_GITHUB_REPO   存放 Release 的仓库，默认 kee972219-cmyk/ai-solver-site
+#   DOWNLOAD_ASSET_NAME    Release 里的文件名，默认 TipoPlan-Desktop.exe
+#   DOWNLOAD_TAG           指定 tag（如 desktop-v1.0.0）；留空 = 最新正式版
+#   DOWNLOAD_GITHUB_TOKEN  可选：读取 Release 用的只读令牌；留空则用 STATS_GITHUB_TOKEN 或匿名
+DOWNLOAD_GITHUB_REPO = os.environ.get("DOWNLOAD_GITHUB_REPO", "kee972219-cmyk/ai-solver-site").strip() \
+    or "kee972219-cmyk/ai-solver-site"
+DOWNLOAD_ASSET_NAME = os.environ.get("DOWNLOAD_ASSET_NAME", "TipoPlan-Desktop.exe").strip() or "TipoPlan-Desktop.exe"
+DOWNLOAD_TAG = os.environ.get("DOWNLOAD_TAG", "").strip()
+DOWNLOAD_GITHUB_TOKEN = os.environ.get("DOWNLOAD_GITHUB_TOKEN", "").strip()
+DOWNLOAD_CACHE_TTL = 600.0
+_download_lock = threading.Lock()
+_download_cache: dict = {"asset": None, "exp": 0.0}
 
 # ---------------- 运行状态 ----------------
 _state: dict = {
@@ -1329,6 +1346,102 @@ async def api_status() -> dict:
 async def api_stats() -> dict:
     """全网累计解题次数（页面底部展示；站长也可直接看）。"""
     return _stats_snapshot()
+
+
+def _download_api_headers(accept: str) -> dict:
+    headers = {
+        "Accept": accept,
+        "User-Agent": "ai-solver-site-download",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = DOWNLOAD_GITHUB_TOKEN or STATS_GITHUB_TOKEN
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _fetch_release_asset() -> dict | None:
+    """在 GitHub Release 里按文件名查找桌面版安装包，返回 {id, name, size}；没有则 None。"""
+    ref = f"tags/{quote(DOWNLOAD_TAG, safe='')}" if DOWNLOAD_TAG else "latest"
+    url = f"{STATS_GITHUB_API}/repos/{DOWNLOAD_GITHUB_REPO}/releases/{ref}"
+    req = urllib.request.Request(url, headers=_download_api_headers("application/vnd.github+json"))
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    for asset in data.get("assets") or []:
+        if isinstance(asset, dict) and asset.get("name") == DOWNLOAD_ASSET_NAME:
+            return {
+                "id": int(asset.get("id") or 0),
+                "name": str(asset.get("name") or DOWNLOAD_ASSET_NAME),
+                "size": int(asset.get("size") or 0),
+            }
+    return None
+
+
+def _download_asset_meta() -> dict | None:
+    """带内存缓存的 Release 资产查询（成功缓存 10 分钟、失败缓存 60 秒）。"""
+    now = time.time()
+    with _download_lock:
+        cached = _download_cache.get("asset")
+        if cached and now < float(_download_cache.get("exp") or 0):
+            return cached
+    try:
+        asset = _fetch_release_asset()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[download] 查询 Release 失败：%s", type(exc).__name__)
+        asset = None
+    with _download_lock:
+        _download_cache["asset"] = asset
+        _download_cache["exp"] = now + (DOWNLOAD_CACHE_TTL if asset else 60.0)
+    return asset
+
+
+def _open_download_stream(asset: dict):
+    """打开 Release 资产的下载流（GitHub API 302 到 CDN，urlopen 自动跟随）。"""
+    url = f"{STATS_GITHUB_API}/repos/{DOWNLOAD_GITHUB_REPO}/releases/assets/{int(asset['id'])}"
+    req = urllib.request.Request(url, headers=_download_api_headers("application/octet-stream"))
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def _download_fallback_url() -> str:
+    if DOWNLOAD_TAG:
+        return f"https://github.com/{DOWNLOAD_GITHUB_REPO}/releases/tag/{quote(DOWNLOAD_TAG, safe='')}"
+    return f"https://github.com/{DOWNLOAD_GITHUB_REPO}/releases/latest"
+
+
+@app.get("/download/windows")
+def download_windows():
+    """下载桌面版客户端（Windows 单文件 exe）：流式代理 GitHub Release 安装包。"""
+    fallback = _download_fallback_url()
+    asset = _download_asset_meta()
+    if not asset:
+        return RedirectResponse(fallback, status_code=302)
+    try:
+        resp = _open_download_stream(asset)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[download] 拉取安装包失败：%s", type(exc).__name__)
+        return RedirectResponse(fallback, status_code=302)
+
+    def _iter_chunks(chunks=64 * 1024):
+        try:
+            while True:
+                chunk = resp.read(chunks)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{DOWNLOAD_ASSET_NAME}"',
+        "Cache-Control": "public, max-age=300",
+    }
+    length = resp.headers.get("Content-Length")
+    if length and str(length).isdigit():
+        headers["Content-Length"] = str(length)
+    return StreamingResponse(_iter_chunks(), media_type="application/octet-stream", headers=headers)
 
 
 @app.post("/api/ask")

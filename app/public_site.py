@@ -9,6 +9,8 @@
     GET  /api/status       模型/队列状态与前端限制
     POST /api/ask          同步返回 {"answer", "elapsed_ms", "backend"}
     POST /api/ask/stream   SSE：meta / delta / done / error
+    GET  /api/desktop/latest  桌面版最新 Release 版本信息（客户端检查更新用）
+    GET  /download/windows    桌面版安装包下载（代理 GitHub Release 资产）
     静态资源              web/ 目录（index.html / style.css / app.js）
 
 推理模式（SITE_MODE）：
@@ -64,7 +66,7 @@ from app.prompts import LEVEL_MAX_TOKENS, build_messages  # noqa: E402
 
 logger = logging.getLogger("ai_solver_site")
 
-APP_VERSION = "1.13.0"
+APP_VERSION = "1.14.0"
 WEB_DIR = ROOT / "web"
 
 # ---------------- 配置（全部可用环境变量覆盖） ----------------
@@ -1361,7 +1363,7 @@ def _download_api_headers(accept: str) -> dict:
 
 
 def _fetch_release_asset() -> dict | None:
-    """在 GitHub Release 里按文件名查找桌面版安装包，返回 {id, name, size}；没有则 None。"""
+    """在 GitHub Release 里按文件名查找桌面版安装包，返回 {id, name, size, tag, published_at}；没有则 None。"""
     ref = f"tags/{quote(DOWNLOAD_TAG, safe='')}" if DOWNLOAD_TAG else "latest"
     url = f"{STATS_GITHUB_API}/repos/{DOWNLOAD_GITHUB_REPO}/releases/{ref}"
     req = urllib.request.Request(url, headers=_download_api_headers("application/vnd.github+json"))
@@ -1373,8 +1375,22 @@ def _fetch_release_asset() -> dict | None:
                 "id": int(asset.get("id") or 0),
                 "name": str(asset.get("name") or DOWNLOAD_ASSET_NAME),
                 "size": int(asset.get("size") or 0),
+                "tag": str(data.get("tag_name") or ""),
+                "published_at": str(data.get("published_at") or ""),
             }
     return None
+
+
+def desktop_version_from_tag(tag: str) -> str:
+    """从 Release tag 解析桌面版版本号：desktop-v1.4.0 -> 1.4.0；无法解析返回空串。"""
+    raw = str(tag or "").strip()
+    if raw.startswith("desktop-v"):
+        raw = raw[len("desktop-v"):]
+    elif raw.startswith("desktop-"):
+        raw = raw[len("desktop-"):]
+    elif raw[:1] in ("v", "V"):
+        raw = raw[1:]
+    return raw if re.fullmatch(r"\d+(?:\.\d+)*", raw) else ""
 
 
 def _download_asset_meta() -> dict | None:
@@ -1442,6 +1458,23 @@ def download_windows():
     if length and str(length).isdigit():
         headers["Content-Length"] = str(length)
     return StreamingResponse(_iter_chunks(), media_type="application/octet-stream", headers=headers)
+
+
+@app.get("/api/desktop/latest")
+async def api_desktop_latest() -> dict:
+    """桌面版客户端「检查更新」用：返回最新 Release 的版本号、大小与下载路径。"""
+    asset = await run_in_threadpool(_download_asset_meta)
+    version = desktop_version_from_tag((asset or {}).get("tag") or "")
+    if not asset or not version:
+        raise ApiError(503, "update_unavailable", "暂时无法获取桌面版更新信息，请稍后再试。")
+    return {
+        "version": version,
+        "tag": str(asset.get("tag") or ""),
+        "asset_name": str(asset.get("name") or DOWNLOAD_ASSET_NAME),
+        "size": int(asset.get("size") or 0),
+        "published_at": str(asset.get("published_at") or ""),
+        "download_url": "/download/windows",
+    }
 
 
 @app.post("/api/ask")

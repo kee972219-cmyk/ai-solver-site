@@ -142,6 +142,12 @@ button {
   pointer-events: auto;
 }
 
+/* 对话态顶栏改为不透明底条：长回答滚动时不与顶栏按钮/文字叠在一起 */
+.app:not(.is-home) .topbar {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line-soft);
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
@@ -265,6 +271,97 @@ button {
   background: var(--err);
 }
 
+/* ---------------- 历史会话下拉面板 ---------------- */
+.history-panel {
+  position: absolute;
+  top: 58px;
+  right: 20px;
+  z-index: 30;
+  width: min(300px, calc(100vw - 32px));
+  padding: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 10px 28px rgba(32, 33, 36, 0.14);
+  animation: rise 0.16s ease-out both;
+}
+
+.hp-head {
+  display: flex;
+  align-items: center;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.hp-head span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.hp-clear {
+  margin-left: auto;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--muted);
+  transition: color 0.15s ease;
+}
+
+.hp-clear:hover {
+  color: var(--err);
+}
+
+.hp-clear.is-confirm {
+  color: var(--err);
+  font-weight: 600;
+}
+
+.hp-list {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+}
+
+.hp-item {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.hp-item:hover {
+  background: var(--surface-soft);
+}
+
+.hp-title {
+  overflow: hidden;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.hp-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.hp-empty {
+  padding: 26px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
 /* ---------------- 首页主视觉 ---------------- */
 .chat {
   flex: 1 1 auto;
@@ -357,6 +454,9 @@ button {
 .msg {
   display: flex;
   gap: 12px;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
   animation: rise 0.22s ease-out both;
 }
 
@@ -421,45 +521,103 @@ button {
 }
 
 .content .label {
-  font-weight: 700;
-  color: var(--text);
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.7;
+  vertical-align: 1px;
 }
 
 .content .line.answer {
   margin: 10px 0 2px;
   padding: 9px 14px;
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--brand-soft);
   font-weight: 600;
   color: var(--brand-strong);
 }
 
 .content .line.answer .label {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  background: transparent;
   color: var(--brand-strong);
+  font-size: inherit;
+  font-weight: 700;
 }
 
+/* 步骤轨道：编号圆点 + 竖线 + 正文 */
 .content .line.step {
-  padding-left: 0;
+  display: flex;
+  gap: 12px;
+  padding: 0 0 14px;
+}
+
+.content .line.step .step-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 0 0 24px;
+  width: 24px;
+}
+
+.content .line.step .step-no {
+  display: grid;
+  place-items: center;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-top: 2px;
+  border: 1.5px solid var(--brand);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--brand-strong);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.content .line.step .step-line {
+  flex: 1 1 auto;
+  width: 2px;
+  min-height: 12px;
+  margin-top: 4px;
+  background: var(--line-soft);
+}
+
+.content .line.step.no-rail .step-line {
+  display: none;
+}
+
+.content .line.step .step-text {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .content .step-ask {
   display: inline-block;
   margin-left: 8px;
-  padding: 2px 10px;
+  padding: 1px 9px;
   border: 1px solid var(--line);
-  border-radius: 999px;
-  background: transparent;
+  border-radius: 11px;
+  background: var(--surface);
   color: var(--muted);
   font: inherit;
   font-size: 12px;
   line-height: 1.7;
-  vertical-align: baseline;
+  vertical-align: 1px;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .content .step-ask:hover,
 .content .step-ask:focus-visible {
-  border-color: transparent;
+  border-color: var(--brand);
   background: var(--brand-soft);
   color: var(--brand-strong);
   outline: none;
@@ -483,36 +641,66 @@ button {
   animation: blink 1s steps(1, end) infinite;
 }
 
-/* 思考中 */
+/* 等待态（还没出首个字）不显示正文光标：进度列表本身就是「在生成」的信号 */
+.msg.assistant.streaming .content:empty::after {
+  content: none;
+}
+
+/* 思考中：三阶段进度（审题 → 定位知识点 → 组织解答） */
 .typing {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
+  display: block;
   padding: 2px 0;
   font-size: 13.5px;
   color: var(--muted);
 }
 
-.dots {
-  display: inline-flex;
-  gap: 4px;
+.thinking-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
-.dots i {
-  width: 6px;
-  height: 6px;
+.t-step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  transition: color 0.3s ease;
+}
+
+.t-step .t-ic {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid var(--line);
   border-radius: 50%;
+  font-size: 10px;
+  line-height: 1;
+  color: transparent;
+  transition: background 0.3s ease, border-color 0.3s ease, color 0.3s ease;
+}
+
+.t-step.doing {
+  color: var(--brand-strong);
+}
+
+.t-step.doing .t-ic {
+  border-color: var(--brand);
+  animation: pulse-ring 1.2s ease-in-out infinite;
+}
+
+.t-step.done {
+  color: var(--text-soft);
+}
+
+.t-step.done .t-ic {
+  border-color: var(--brand);
   background: var(--brand);
-  opacity: 0.35;
-  animation: bounce 1.1s ease-in-out infinite;
-}
-
-.dots i:nth-child(2) {
-  animation-delay: 0.15s;
-}
-
-.dots i:nth-child(3) {
-  animation-delay: 0.3s;
+  color: var(--on-brand);
 }
 
 .msg-meta {
@@ -540,24 +728,95 @@ button {
   color: var(--brand-strong);
 }
 
+.meta-stop {
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--err);
+  font-size: 12px;
+  transition: background 0.15s ease;
+}
+
+.meta-stop:hover {
+  background: var(--err-soft);
+}
+
 /* 错误与停止 */
 .msg.assistant.has-error .content {
-  padding: 10px 14px;
+  padding: 0;
+  background: transparent;
+}
+
+.avatar.is-error {
+  display: grid;
+  place-items: center;
+  background: var(--err);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* 错误卡片：标题讲结果 + 原因行给解释 + 两个动作按钮 */
+.error-card {
+  max-width: 640px;
+  margin-top: 4px;
+  padding: 14px 16px;
   border-radius: 12px;
   background: var(--err-soft);
 }
 
-.error-box {
+.error-card .e-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  color: var(--err);
+  gap: 8px;
   font-size: 14px;
+  font-weight: 600;
+  color: var(--err);
 }
 
-.error-box p {
-  margin: 0;
+.error-card .e-reason {
+  margin-top: 5px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--err);
+  opacity: 0.85;
+}
+
+.error-card .e-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.e-btn {
+  padding: 6px 16px;
+  border: 1px solid transparent;
+  border-radius: 15px;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1.5;
+  transition: background 0.15s ease;
+}
+
+.e-btn.primary {
+  background: var(--err);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.e-btn.primary:hover {
+  background: #b3261e;
+}
+
+.e-btn.secondary {
+  border-color: rgba(217, 48, 37, 0.35);
+  color: var(--err);
+}
+
+.e-btn.secondary:hover {
+  background: rgba(217, 48, 37, 0.08);
 }
 
 .inline-error,
@@ -593,8 +852,34 @@ button {
 
 /* ---------------- 底部输入区 ---------------- */
 .composer-area {
+  position: relative;
   flex: 0 0 auto;
   padding: 6px 0 calc(10px + env(safe-area-inset-bottom, 0px));
+}
+
+/* 回到底部浮球（对话内容上滚后出现，点击回到底部并恢复跟随） */
+.jump-bottom {
+  position: absolute;
+  top: -50px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--brand);
+  font-size: 16px;
+  line-height: 1;
+  box-shadow: 0 4px 14px rgba(32, 33, 36, 0.14);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.jump-bottom:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
 }
 
 .notice {
@@ -609,6 +894,8 @@ button {
 }
 
 .composer {
+  width: min(680px, 100%);
+  margin: 0 auto;
   padding: 12px 14px 10px 20px;
   border: 1px solid var(--line);
   border-radius: 28px;
@@ -678,10 +965,26 @@ button {
 }
 
 .level.is-active {
-  background: var(--surface);
+  background: var(--brand);
+  color: var(--on-brand);
+  font-weight: 600;
+}
+
+/* 档位说明行：随选中档位切换文案，让「选的是哪一档」可读 */
+.level-hint {
+  width: min(680px, calc(100% - 16px));
+  margin: 10px auto 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  text-align: left;
+  transition: opacity 0.2s ease;
+}
+
+.level-hint b {
   color: var(--brand-strong);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(32, 33, 36, 0.16);
 }
 
 .actions {
@@ -800,6 +1103,16 @@ button {
   }
 }
 
+@keyframes pulse-ring {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(47, 111, 94, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(47, 111, 94, 0);
+  }
+}
+
 /* ---------------- 无障碍 ---------------- */
 button:focus-visible,
 a:focus-visible {
@@ -861,6 +1174,28 @@ a:focus-visible {
 
   .composer {
     padding: 10px 12px 8px 16px;
+  }
+
+  .level-hint {
+    padding-left: 12px;
+    font-size: 12px;
+  }
+
+  .jump-bottom {
+    top: -46px;
+    right: 2px;
+    width: 34px;
+    height: 34px;
+    font-size: 15px;
+  }
+
+  .history-panel {
+    top: 54px;
+    right: 10px;
+  }
+
+  .content .line.step {
+    gap: 10px;
   }
 
   .level {

@@ -48,6 +48,7 @@
         <span class="brand-name">题破计划</span>
       </a>
       <div class="top-actions">
+        <button type="button" class="ghost" id="historyBtn" aria-haspopup="true" aria-expanded="false" aria-controls="historyPanel">历史</button>
         <button type="button" class="ghost" id="newChat">新对话</button>
         <div class="status" id="status" data-state="loading" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
@@ -59,6 +60,13 @@
           </svg>
           <span>下载桌面版</span>
         </a>
+      </div>
+      <div class="history-panel" id="historyPanel" hidden>
+        <div class="hp-head">
+          <span>历史会话</span>
+          <button type="button" class="hp-clear" id="historyClear">清空全部</button>
+        </div>
+        <div class="hp-list" id="historyList"></div>
       </div>
     </header>
 
@@ -88,6 +96,7 @@
     </noscript>
 
     <footer class="composer-area">
+      <button type="button" class="jump-bottom" id="jumpBottom" hidden title="回到底部" aria-label="回到底部">↓</button>
       <div class="notice" id="notice" role="alert" hidden></div>
       <form class="composer" id="form" autocomplete="off">
         <label class="sr-only" for="input">输入题目</label>
@@ -105,6 +114,8 @@
           </div>
         </div>
       </form>
+
+      <p class="level-hint" id="levelHint" aria-live="polite"><b>名师精讲</b> — 完整规范解答，每一步都给教材依据，答完可逐步追问。</p>
 
       <div class="samples" aria-label="示例题目">
         <button type="button" class="sample" data-sample="小明买了 3 本练习本和 2 支钢笔，共花了 28 元。已知每支钢笔 8 元，求每本练习本多少元？">

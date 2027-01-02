@@ -26,6 +26,7 @@
     historyPanel: $('historyPanel'),
     historyList: $('historyList'),
     historyClear: $('historyClear'),
+    themeBtn: $('themeBtn'),
   };
 
   const state = {
@@ -977,6 +978,18 @@
 
   // ---------------- 事件绑定 ----------------
   function bindEvents() {
+    if (window.TipoTheme) window.TipoTheme.refresh();
+    if (els.themeBtn && window.TipoTheme) {
+      els.themeBtn.addEventListener('click', (e) => {
+        const rect = els.themeBtn.getBoundingClientRect();
+        // 键盘触发（detail === 0）没有鼠标坐标，从按钮中心扩散
+        const keyboard = e.detail === 0;
+        const x = keyboard ? rect.left + rect.width / 2 : e.clientX;
+        const y = keyboard ? rect.top + rect.height / 2 : e.clientY;
+        window.TipoTheme.toggle({ x, y });
+      });
+    }
+
     els.form.addEventListener('submit', (e) => {
       e.preventDefault();
       submitQuestion();

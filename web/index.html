@@ -3,8 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#202124" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" id="themeColor">
   <title>题破计划 · 资深数学老师 AI 分步精讲（中小学数学解题）</title>
   <meta name="description" content="题破计划：像资深数学老师一样讲题的 AI 解题助手。回归教材、分步解析、二级结论推导、易错与质疑点提示，每一步都可以继续追问。">
   <meta name="keywords" content="题破计划,数学解题,AI 数学老师,中小学数学,分步解析,高中数学,初中数学,小学数学">
@@ -18,6 +17,7 @@
   <meta property="og:image" content="https://tipoplan.onrender.com/assets/logo-mark@2x.png">
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="/assets/logo-mark.png" type="image/png">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <script type="application/ld+json">
   {
@@ -60,6 +60,15 @@
           </svg>
           <span>下载桌面版</span>
         </a>
+        <button type="button" class="theme-btn" id="themeBtn" title="切换到深色模式" aria-label="切换到深色模式" aria-pressed="false">
+          <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" focusable="false">
+            <path d="M20 14.6A8.2 8.2 0 0 1 9.4 4 8.2 8.2 0 1 0 20 14.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2.8v2.2M12 19v2.2M4.8 4.8l1.6 1.6M17.6 17.6l1.6 1.6M2.8 12H5M19 12h2.2M4.8 19.2l1.6-1.6M17.6 6.4l1.6-1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
       <div class="history-panel" id="historyPanel" hidden>
         <div class="hp-head">

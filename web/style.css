@@ -20,10 +20,12 @@
   --err-soft: #fce8e6;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+  color-scheme: light;
 }
 
+/* 深色：系统偏好（未手动选择时）与手动选择共用同一组令牌 */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #202124;
     --surface: #292a2d;
     --surface-soft: #303134;
@@ -41,6 +43,56 @@
     --warn: #fdd663;
     --err: #f28b82;
     --err-soft: rgba(242, 139, 130, 0.14);
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #202124;
+  --surface: #292a2d;
+  --surface-soft: #303134;
+  --text: #e8eaed;
+  --text-soft: #dadce0;
+  --muted: #9aa0a6;
+  --line: #5f6368;
+  --line-soft: #3c4043;
+  --brand: #8fcdb8;
+  --brand-strong: #b6e2d3;
+  --brand-soft: rgba(143, 205, 184, 0.14);
+  --accent: #e6b85c;
+  --on-brand: #10231d;
+  --ok: #81c995;
+  --warn: #fdd663;
+  --err: #f28b82;
+  --err-soft: rgba(242, 139, 130, 0.14);
+  color-scheme: dark;
+}
+
+/* ---------------- 主题切换：从触点扩散的圆形揭示 ----------------
+   theme.js 在切换前写入 --theme-x / --theme-y / --theme-r（触点到最远角的距离），
+   View Transitions 截取新旧两帧，新帧以 clip-path 圆形从触点向外展开盖住旧帧。 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-new(root) {
+  animation: theme-reveal 680ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+@keyframes theme-reveal {
+  from {
+    clip-path: circle(0 at var(--theme-x, 50vw) var(--theme-y, 0px));
+  }
+  to {
+    clip-path: circle(var(--theme-r, 150vmax) at var(--theme-x, 50vw) var(--theme-y, 0px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-new(root) {
+    animation: none !important;
   }
 }
 
@@ -57,6 +109,10 @@
 html,
 body {
   height: 100%;
+}
+
+html {
+  background: var(--bg);
 }
 
 body {
@@ -235,6 +291,53 @@ button {
 
 .download-btn svg {
   flex: 0 0 auto;
+}
+
+/* 主题切换按钮（右上角，圆钮；浅色显示月亮、深色显示太阳） */
+.theme-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.theme-btn:hover {
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.theme-btn svg {
+  display: block;
+}
+
+.theme-btn .icon-sun {
+  display: none;
+}
+
+:root[data-theme="dark"] .theme-btn .icon-sun {
+  display: block;
+}
+
+:root[data-theme="dark"] .theme-btn .icon-moon {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .theme-btn .icon-sun {
+    display: block;
+  }
+
+  :root:not([data-theme="light"]) .theme-btn .icon-moon {
+    display: none;
+  }
 }
 
 .status {
@@ -1225,6 +1328,15 @@ a:focus-visible {
 
   .download-btn span {
     display: none;
+  }
+
+  .top-actions {
+    gap: 8px;
+  }
+
+  .theme-btn {
+    width: 32px;
+    height: 32px;
   }
 }
 
